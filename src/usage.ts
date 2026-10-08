@@ -177,7 +177,7 @@ function locate(project: string | undefined): {
  * non-alphanumeric character flattened to a dash, so `-Users-plog-my-app` could be `my-app`
  * or `my.app` — unguessable. One bounded head read, alongside the one the label already does.
  */
-function transcriptCwd(file: string): string | undefined {
+export function transcriptCwd(file: string): string | undefined {
   try {
     return /"cwd":"((?:[^"\\]|\\.){1,400})"/.exec(readHead(file, 16 * 1024))?.[1];
   } catch {

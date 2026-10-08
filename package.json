@@ -2,7 +2,7 @@
   "name": "vox-ai-guide",
   "displayName": "Vox AI Guide for VSCode",
   "description": "Explains where your Copilot and Claude configuration lives, what it costs in tokens, and which credentials it exposes. Local only, nothing is written without a preview.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "plog",
   "icon": "media/icon.png",
   "engines": {
@@ -98,6 +98,11 @@
           "type": "number",
           "default": 150000,
           "description": "Context threshold past which the status bar switches to warning (a /clear or /compact starts to pay off)."
+        },
+        "voxAiGuide.compactOnResume.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "When you reopen a Claude chat past the warning threshold after its prompt cache has expired (one hour), offer to compact it before your next message re-reads the whole history at full price. Runs Claude Code's own CLI on this host; nothing happens without your click."
         },
         "voxAiGuide.library.path": {
           "type": "string",

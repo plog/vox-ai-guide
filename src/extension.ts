@@ -6,6 +6,7 @@ import { scanTranscripts } from './secrets';
 import { DoctorSidebar } from './sidebar';
 import { CleanupGroup, deleteArchives, groupForCleanup, humanBytes, shortPath } from './cleanup';
 import { openChatTabs } from './claudeTabs';
+import { CACHE_TTL_MS, canCompactHere, compactSession } from './compact';
 import {
   Conversation,
   conversationById,
@@ -19,6 +20,10 @@ import {
 let status: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 let sidebar: DoctorSidebar;
+let log: vscode.OutputChannel;
+
+/** Chats already offered a compaction at resume, by `id@lastActivity`: one offer per pause. */
+const offeredCompact = new Set<string>();
 
 /**
  * The chat the status bar must keep describing, or undefined to follow the most recently
@@ -70,7 +75,8 @@ export function activate(ctx: vscode.ExtensionContext): void {
 
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   status.command = 'voxAiGuide.sessions';
-  ctx.subscriptions.push(status);
+  log = vscode.window.createOutputChannel('Vox AI Guide');
+  ctx.subscriptions.push(status, log);
 
   // Set when VSCode runs us locally as a fallback in a remote window: everything we scan
   // then describes the laptop, not the host the developer is working on.
@@ -256,9 +262,9 @@ function ago(d: Date): string {
  * it in; and since VSCode never says which side-panel chat has the focus, picking a row here
  * is the only way to aim the figure at a tool other than Claude.
  *
- * "Compact" cannot be run for the user: the Claude Code extension exposes no command that
- * sends text into a chat. The honest gesture is to put `/compact` in the clipboard and
- * focus the chat input — one paste away, and the user sees what runs.
+ * "Compact" runs Claude Code's CLI on the stored session when this host can see both the
+ * transcript and the CLI (see compact.ts). Otherwise — a remote window served from the
+ * laptop, no Claude Code installed — `/compact` goes to the clipboard, one paste away.
  */
 async function showSessions(): Promise<void> {
   // The status bar refreshes on a 20 s tick; the list is computed now. With two chats
@@ -275,7 +281,7 @@ async function showSessions(): Promise<void> {
   // Item buttons need createQuickPick — showQuickPick has no per-row buttons.
   const compactButton: vscode.QuickInputButton = {
     iconPath: new vscode.ThemeIcon('fold'),
-    tooltip: 'Compact — copies /compact and focuses Claude',
+    tooltip: 'Compact this chat',
   };
   const pinButton: vscode.QuickInputButton = {
     iconPath: new vscode.ThemeIcon('pin'),
@@ -360,6 +366,11 @@ async function showSessions(): Promise<void> {
   };
 
   const prepareCompact = async (sessionId?: string): Promise<void> => {
+    const target = recentSessions(transcriptRoot(), 50).find((s) => s.id === sessionId);
+    if (target && canCompactHere(target.file)) {
+      await runCompact(target);
+      return;
+    }
     await vscode.env.clipboard.writeText('/compact');
     try {
       if (sessionId) {
@@ -418,7 +429,7 @@ async function showSessions(): Promise<void> {
     } else if (pick?.action === 'open' && pick.sessionId) {
       void openSession(pick.sessionId);
     } else if (pick?.action === 'compact') {
-      void prepareCompact();
+      void prepareCompact(activeChatSession().sessionId);
     } else if (pick?.action === 'unpin') {
       pinnedId = undefined;
       void memento?.update(PIN_KEY, undefined);
@@ -628,9 +639,65 @@ function refresh(verbose: boolean): void {
     : undefined;
   status.show();
 
+  if (live && hot && usage.file) {
+    offerCompactOnResume({ ...usage, file: usage.file });
+  }
+
   if (verbose) {
     showDoctor();
   }
+}
+
+/**
+ * The one moment compacting pays for sure: a heavy chat brought back on screen after its
+ * prompt cache expired. Its next message would re-read the whole history at full price;
+ * compacting now costs about that once, and every following turn starts from the summary.
+ * A paused chat nobody reopens costs nothing — so we never compact in the background.
+ */
+function offerCompactOnResume(chat: Conversation & { file: string }): void {
+  const cfg = vscode.workspace.getConfiguration('voxAiGuide');
+  const idle = Date.now() - chat.lastActivity.getTime();
+  const key = `${chat.id}@${chat.lastActivity.getTime()}`;
+  if (
+    cfg.get<boolean>('compactOnResume.enabled') === false ||
+    idle < CACHE_TTL_MS ||
+    offeredCompact.has(key) ||
+    !canCompactHere(chat.file)
+  ) {
+    return;
+  }
+  offeredCompact.add(key);
+
+  const k = Math.round(chat.contextTokens / 1000);
+  const hours = Math.floor(idle / CACHE_TTL_MS);
+  void vscode.window
+    .showInformationMessage(
+      `Vox AI: this chat has been idle ${hours > 1 ? `${hours} hours` : 'over an hour'}, so its cache ` +
+        `has expired. Your next message would re-read all ${k}k tokens at full price. Compact it first?`,
+      'Compact now',
+      'Not now',
+    )
+    .then((choice) => {
+      if (choice === 'Compact now') {
+        void runCompact(chat);
+      }
+    });
+}
+
+async function runCompact(chat: { id: string; file: string; label: string; contextTokens: number }): Promise<void> {
+  const before = Math.round(chat.contextTokens / 1000);
+  if (await compactSession(chat, log)) {
+    const after = recentSessions(transcriptRoot(), 50).find((s) => s.id === chat.id);
+    vscode.window.setStatusBarMessage(
+      `Vox AI: chat compacted — ${before}k → ${after ? Math.round(after.contextTokens / 1000) : '?'}k tokens`,
+      10_000,
+    );
+  } else {
+    void vscode.window.showWarningMessage(
+      'Vox AI: compaction failed — see the "Vox AI Guide" output. Type /compact in the chat instead.',
+    );
+  }
+  refresh(false);
 }
 
 export function deactivate(): void {

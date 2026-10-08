@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+- **Compact on resume.** Reopen a heavy Claude chat after its prompt cache expired (one hour)
+  and the extension offers to compact it before your next message re-reads the whole history at
+  full price. It runs Claude Code's own CLI on the host the chat lives on — local, SSH, WSL or
+  container — and never compacts on its own.
+- The compact button in the chat list now compacts the chat instead of copying `/compact`.
+  Falls back to the clipboard when the chat is not reachable from where the extension runs.
+- README rewritten; build notes moved to `CONTRIBUTING.md`.
+
 ## 0.5.1
 
 - Removed a project folder name that had been quoted in a source comment, and two screenshots

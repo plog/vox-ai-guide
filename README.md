@@ -33,7 +33,9 @@ An icon in the activity bar shows four figures — secrets found, fixes availabl
 
 ### A status bar counter
 
-The context size of the conversation in front of you, in thousands of tokens. Past your threshold it warns: from there, every turn resends a history you pay for twice. Click it to list every recent chat with its own counter, or copy a ready-to-paste `/compact`.
+The context size of the conversation in front of you, in thousands of tokens. Past your threshold it warns: from there, every turn resends a history you pay for twice. Click it to list every recent chat with its own counter, and compact any of them in one click.
+
+When you come back to a heavy chat after more than an hour, its prompt cache has expired and your next message would re-read the whole history at full price. The extension offers to compact it first. It never compacts on its own: a paused chat you never reopen costs nothing. Works in local, SSH, WSL and container windows, as long as the extension runs on the same side as Claude Code.
 
 <p align="center">
   <img src="media/screenshots/status-chats.png" width="520" alt="The status bar shows 154k with a warning; clicking it lists the project's chats with their context size and offers to compact the current one">
@@ -45,7 +47,7 @@ The context size of the conversation in front of you, in thousands of tokens. Pa
 |---|---|
 | `Vox AI: Diagnose my AI configuration` | Opens the full diagnostic panel |
 | `Vox AI: How is my Claude session doing?` | Context size, model and subagents of the current chat |
-| `Vox AI: List my Claude conversations (and compact one)` | Every recent chat with its counter; copies `/compact` for the one you pick |
+| `Vox AI: List my Claude conversations (and compact one)` | Every recent chat with its counter; compacts the one you pick |
 | `Vox AI: Scan my Claude transcripts for secrets` | Sweeps `~/.claude/projects/**/*.jsonl` for credentials |
 | `Vox AI: Clean up old conversation archives` | Lists chat logs by project and size, deletes to the Trash |
 
@@ -118,6 +120,7 @@ On a detected secret there are only two actions: **Open** the file at the right 
 |---|---|---|
 | `voxAiGuide.statusBar.enabled` | `true` | Show the current Claude session's context size in the status bar |
 | `voxAiGuide.statusBar.warnAtTokens` | `150000` | Threshold past which the status bar warns |
+| `voxAiGuide.compactOnResume.enabled` | `true` | Offer to compact a heavy chat you reopen after its cache expired |
 | `voxAiGuide.library.path` | `""` | Folder holding your team's best-practice entries (Markdown with a `slot:` header). Falls back to `~/.claude/vox-library`. Read locally, never fetched |
 
 ## Install
@@ -128,34 +131,10 @@ Search **Vox AI Guide** in the Extensions view, or:
 code --install-extension plog.vox-ai-guide
 ```
 
-## Develop
-
-```bash
-npm install
-npm run compile          # or: npm run watch
-npm test
-```
-
-**F5** launches a test window. `npx @vscode/vsce package` builds the `.vsix`.
-
-To add a fix, edit `src/fixes.ts` only. A fix is `{ id, title, why, gain, applicable(), preview(), apply() }`; `preview()` is mandatory.
-
-| File | Role |
-|---|---|
-| `src/scan.ts` | Instruction locations, settings layers, warnings |
-| `src/secrets.ts` | Credential detection — never carries a value |
-| `src/fixes.ts` | Fixes and tips |
-| `src/usage.ts` | Transcript reading: current session, spend split |
-| `src/panel.ts` | The diagnostic panel |
-| `src/sidebar.ts` | The activity-bar view and badge |
-| `src/cleanup.ts` | Archive grouping and deletion to the Trash |
-| `src/claudeTabs.ts` | Which chat is on screen, from Claude Code's tab order |
-| `src/paths.ts` | Cross-platform paths, JSON I/O with `.bak` |
-
 ## Scope
 
 VSCode only. Developers running `claude` in a terminal outside VSCode are not covered.
 
 ## License
 
-MIT. Questions, false positives, fixes to add: [open an issue](https://github.com/plog/vox-ai-guide/issues).
+MIT. Questions, false positives, fixes to add: [open an issue](https://github.com/plog/vox-ai-guide/issues). To build from source or add a fix, see [CONTRIBUTING.md](CONTRIBUTING.md).
