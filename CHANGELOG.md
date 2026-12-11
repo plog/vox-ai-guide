@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.3
+
+- A new, shorter README: what the extension does for you, without the internals.
+
 ## 0.6.2
 
 Two alerts that a daily budget raises too late.

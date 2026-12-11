@@ -1,140 +1,97 @@
-# Vox AI Guide for VSCode
-
-Shows where your Copilot and Claude Code configuration lives, what it costs you in tokens on every turn, and which credentials it exposes. Runs locally, sends nothing anywhere, and never writes a file without showing you the diff first.
-
 <p align="center">
-  <img src="media/screenshots/secrets.png" width="520" alt="The sidebar summary: secrets in your config, fixes suggested, lines re-sent every turn, context size of the current chat">
+  <img src="media/icon.png" width="96" alt="">
 </p>
 
-## Why
-
-Copilot reads five kinds of instruction file. Claude Code reads another set. They overlap in one place and contradict each other in three, and somewhere in there a settings file holds an API key.
-
-Two questions, one sweep of the same files:
-
-- **Is my AI setup costing more than it should?** An oversized `CLAUDE.md` is re-sent on every turn. Subagents inherit the session's model, so every code search runs on the most expensive one.
-- **Are my keys safe?** The same `CLAUDE.md` with an API key in it sends that key to the provider on every turn. If the file is tracked by git, it is already gone.
-
-Every fix explains *why* before it offers a button, so you learn the mechanism instead of depending on the tool.
-
-## What you get
-
-### A diagnostic panel
-
-`Vox AI: Diagnose my AI configuration` opens the full map in an editor tab. Six sections: secrets, current Claude session, suggested fixes, every instruction file (present or not, loaded or not), active VSCode settings with the layer they come from, and habits.
+<h1 align="center">Vox AI Guide</h1>
 
 <p align="center">
-  <img src="media/screenshots/fixes.png" width="720" alt="The Fixes tab: one suggested fix with its explanation and a Review button, followed by the fixes already in place, each opening the file or setting it lives in">
+  <b>See what your AI assistant costs you, what it reads, and what it leaks.</b><br>
+  For Claude Code and GitHub Copilot in VS Code. 100% local.
 </p>
-
-### A sidebar
-
-An icon in the activity bar shows four figures — secrets found, fixes available, lines re-sent every turn, context size of the current chat. Each one is a button into the tab that explains it. The badge counts exposed credentials.
-
-### A status bar counter
-
-The context size of the conversation in front of you, in thousands of tokens. Past your threshold it warns: from there, every turn resends a history you pay for twice. Click it to list every recent chat with its own counter, and compact any of them in one click.
-
-When you come back to a heavy chat after more than an hour, its prompt cache has expired and your next message would re-read the whole history at full price. The extension offers to compact it first. It never compacts on its own: a paused chat you never reopen costs nothing. Works in local, SSH, WSL and container windows, as long as the extension runs on the same side as Claude Code.
 
 <p align="center">
-  <img src="media/screenshots/status-chats.png" width="520" alt="The status bar shows 154k with a warning; clicking it lists the project's chats with their context size and offers to compact the current one">
+  <img src="media/screenshots/secrets.png" width="560" alt="The Vox AI sidebar: secrets found, fixes suggested, lines re-sent every turn, context size of the current chat">
 </p>
 
-## Commands
+---
 
-| Command | What it does |
+## Three questions, answered at a glance
+
+### 💸 How much am I spending?
+
+A counter in the status bar shows how big your current chat has grown and what your next message will cost. Hover it to see what you have spent today.
+
+It also tells you where the money goes. On the machine this project came from, **86% of the bill came from helper agents** quietly running on the most expensive model. One click fixes that.
+
+### 🔑 Are my keys safe?
+
+An API key in a config file can be sent to the AI on every message, or pushed to git for good. Vox AI finds those keys, tells you **how far each one went**, and what to do about it: hide it, or revoke it.
+
+It also scans your chat history. Everything that crossed your screen is in it, including a `cat .env` from last month.
+
+**A secret is never shown**, not even to you. Only its location is.
+
+### 📄 What is my assistant actually reading?
+
+Copilot and Claude Code each read their own instruction files, and they don't always agree. Vox AI lists every file, says which ones are really loaded, and how many lines are re-sent on every message.
+
+---
+
+## Fixes you understand
+
+Every suggestion explains **why** before offering a button, and shows you the change before making it.
+
+<p align="center">
+  <img src="media/screenshots/fixes.png" width="720" alt="The Fixes tab: a suggested fix with its explanation and a Review button">
+</p>
+
+A few examples:
+
+- **Run helper agents on a smaller model** so code searches stop costing Opus prices.
+- **Make Copilot and Claude share one instruction file** instead of two that disagree.
+- **Get answers without the filler.** No more preambles or closing summaries.
+- **Let long chats compact themselves** before they get expensive.
+
+---
+
+## Alerts before the bill
+
+<p align="center">
+  <img src="media/screenshots/status-chats.png" width="520" alt="The status bar counter at 154k with a warning, and the list of recent chats with their size">
+</p>
+
+| | |
 |---|---|
-| `Vox AI: Diagnose my AI configuration` | Opens the full diagnostic panel |
-| `Vox AI: How is my Claude session doing?` | Context size, model and subagents of the current chat |
-| `Vox AI: List my Claude conversations (and compact one)` | Every recent chat with its counter; compacts the one you pick |
-| `Vox AI: Scan my Claude transcripts for secrets` | Sweeps `~/.claude/projects/**/*.jsonl` for credentials |
-| `Vox AI: Clean up old conversation archives` | Lists chat logs by project and size, deletes to the Trash |
+| 🔥 **Runaway spend** | Your AI is spending faster than $25 an hour, for example a loop or a swarm of agents. You know within minutes. |
+| 📅 **Daily budget** | Set a daily limit. The status bar turns amber at 80% and red past it. |
+| 💬 **Chat budget** | Set a limit for a single conversation. |
+| 🧠 **Expensive helpers** | Helper agents are running on Opus. One click moves them to a smaller model. |
+| ♻️ **Stale chat** | You come back to a long chat after a break and its cache has expired. Vox AI offers to compact it first, so you don't pay to re-read the whole thing. |
 
-## What it checks
+Budgets are off until you set them. Search **Vox AI** in VS Code settings.
 
-### Secrets, and how they escape
+---
 
-A conventional scanner tells you a key is present. This one tells you **how far it went**, because the fix depends on it:
+## Private by design
 
-| Vector | Reach | Fix |
-|---|---|---|
-| **Git** — the file is tracked and was pushed | The whole repository, permanently | Revoke the key. A `.gitignore` added afterwards repairs nothing |
-| **Context** — the file is loaded into the prompt | The provider, plus your local transcripts | Remove the secret, then revoke |
+- **Nothing leaves your machine.** No account, no telemetry, no network calls.
+- **Nothing changes without your OK.** You see every change before it is written, and a backup is kept.
+- **Deleting goes to the Trash.** You see exactly what will go before anything is deleted.
 
-The usual traps: the `env` block of `settings.json`, `claudeCode.environmentVariables` in `.vscode/settings.json` (version-controlled by default), the `env` block of an MCP server in `.mcp.json`. And the one nobody thinks about: Claude Code transcripts record everything that hit the screen — a `cat .env`, a `printenv`, an API response. `/clear` erases nothing on disk.
+---
 
-**The value of a secret is never displayed.** Not in the panel, not in a notification, not in a log. The `Finding` type does not carry it, so it cannot leak through a screenshot, a screen share, or an agent asked to read the panel.
-
-### Cost
-
-Both tools bill per token. The extension walks your local transcripts and splits the spend three ways:
-
-| Bucket | What it is | What to do |
-|---|---|---|
-| **Helper agents** | Everything the subagents burned | Pin them to a cheaper model — they inherit the session's by default |
-| **Long chats** | Turns whose context had already passed 150k | `/clear` between tasks |
-| **Normal work** | The rest | Nothing — this is what you meant to spend |
-
-On the machine this project came from, 86% of the spend sat in the first bucket: 78 code searches on Opus.
-
-### Instruction files
-
-Every location we know of, in four tables, and for each file: who reads it, how far it reaches, whether it exists, and whether it is **actually loaded** — several depend on a VSCode setting people forget to switch on.
-
-- **Claude Code** — numbered in the order they stack.
-- **Copilot** — unnumbered; it merges its files with no documented precedence.
-- **On demand** — `.claude/skills`, `.claude/agents`, `.claude/commands`, `.github/prompts`, `.github/chatmodes`. Only the name and a one-line description sit in the permanent context; the body loads when used. This is the way out of a bloated `CLAUDE.md`.
-- **The rest of the ecosystem** — Cursor, Windsurf, Cline, Roo, Continue, Gemini, Zed, Aider, Junie. A stale `.cursorrules` can quietly win over `AGENTS.md`, because some editors take the first file they find.
-
-A tool you do not have still gets a row. You cannot learn the shape of a system from a list of the parts you already installed.
-
-## The fixes
-
-Each one carries its *why* and shows a before/after preview before touching anything. Writes to `~/.claude/settings.json` create a `.bak` first.
-
-| Fix | Effect |
-|---|---|
-| Make Copilot read `CLAUDE.md` | `chat.useClaudeMdFile` — one file for both tools |
-| Bridge `AGENTS.md` to Claude Code | A one-line `CLAUDE.md` importing your existing `AGENTS.md` (Claude never reads it on its own) |
-| Move code search off the most expensive model | The `Explore` agent runs on a small model instead of inheriting Opus |
-| Calibrate the general-purpose agent on Sonnet | Same mechanism, for the general-purpose agent |
-| Bring reasoning effort back to "medium" | Stop paying for long reasoning on trivial turns |
-| Let long chats compact themselves | `autoCompactEnabled` |
-| Ask for answers without filler | A concision rule that kills preambles and closing summaries, without touching code output |
-| Cap Copilot agent loops | `chat.agent.maxRequests` to 25 |
-| Set the response style once and for all | In the one file every tool reads, not in a Copilot-only `.github/copilot-instructions.md` |
-| Close the tabs polluting your context | Copilot builds its context from your open editors |
-
-On a detected secret there are only two actions: **Open** the file at the right line, or **Ignore** it in `.gitignore`. No automatic rewriting of a file that holds a credential. When the file is already tracked, the fix points at revocation instead.
-
-## Privacy
-
-- **Zero network egress.** Local reads, displayed to you, on your machine. On a secret detector, the slightest callback would be credential exfiltration.
-- **Nothing collected, nothing to declare.** Transcripts contain client code; centralising them, even internally, touches NDAs and worker-consultation law. If management wants figures, they exist at organisation level in the Anthropic Admin API and the GitHub billing report.
-- **Deleting is the one irreversible act**, so it goes to the Trash, only touches chat logs inside known archive folders, spares the live conversation, and names the exact count and size before it runs.
-
-## Settings
-
-| Setting | Default | What it does |
-|---|---|---|
-| `voxAiGuide.statusBar.enabled` | `true` | Show the current Claude session's context size in the status bar |
-| `voxAiGuide.statusBar.warnAtTokens` | `150000` | Threshold past which the status bar warns |
-| `voxAiGuide.compactOnResume.enabled` | `true` | Offer to compact a heavy chat you reopen after its cache expired |
-| `voxAiGuide.library.path` | `""` | Folder holding your team's best-practice entries (Markdown with a `slot:` header). Falls back to `~/.claude/vox-library`. Read locally, never fetched |
-
-## Install
-
-Search **Vox AI Guide** in the Extensions view, or:
+## Get started
 
 ```bash
 code --install-extension plog.vox-ai-guide
 ```
 
-## Scope
+Then click the **Vox AI** icon in the activity bar, or run **Vox AI: Diagnose my AI configuration** from the command palette.
 
-VSCode only. Developers running `claude` in a terminal outside VSCode are not covered.
+Works in local, SSH, WSL and container windows. Claude Code is covered when it runs inside VS Code.
 
-## License
+---
 
-MIT. Questions, false positives, fixes to add: [open an issue](https://github.com/plog/vox-ai-guide/issues). To build from source or add a fix, see [CONTRIBUTING.md](CONTRIBUTING.md).
+<p align="center">
+  MIT license · <a href="https://github.com/plog/vox-ai-guide/issues">Report an issue</a> · <a href="CONTRIBUTING.md">Contribute</a>
+</p>
