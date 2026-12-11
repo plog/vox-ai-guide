@@ -67,12 +67,57 @@ function archiveRoots(): string[] {
     roots.push(path.join(userDir, 'workspaceStorage'));
     roots.push(path.join(userDir, 'globalStorage', 'emptyWindowChatSessions'));
   }
-  return roots.map((r) => path.resolve(r));
+  return roots.map(canonical);
+}
+
+/**
+ * The real, comparable form of a path: symlinks resolved (a `~/.claude` linked elsewhere, or
+ * a link planted inside the archive pointing out of it), and case folded where the disk
+ * ignores case. Without it, `startsWith` both refuses legitimate files and accepts a link
+ * that leads outside.
+ */
+function canonical(p: string): string {
+  let real = path.resolve(p);
+  try {
+    real = fs.realpathSync.native(real);
+  } catch {
+    // Not there (yet): resolve the parent, keep the name.
+    try {
+      real = path.join(fs.realpathSync.native(path.dirname(real)), path.basename(real));
+    } catch {
+      /* keep the resolved form */
+    }
+  }
+  return process.platform === 'linux' ? real : real.toLowerCase();
 }
 
 function insideArchive(file: string): boolean {
-  const resolved = path.resolve(file);
-  return archiveRoots().some((root) => resolved.startsWith(root + path.sep));
+  const real = canonical(file);
+  return archiveRoots().some((root) => real.startsWith(root + path.sep));
+}
+
+/** Total size of a folder, links not followed. */
+function folderBytes(dir: string): number {
+  let n = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    try {
+      if (e.isDirectory()) {
+        n += folderBytes(p);
+      } else if (e.isFile()) {
+        n += fs.statSync(p).size;
+      }
+    } catch {
+      /* vanished meanwhile */
+    }
+  }
+  return n;
 }
 
 export interface CleanupResult {
@@ -101,7 +146,7 @@ export async function deleteArchives(
   opts: { protect?: string; remove: (file: string) => Promise<void> },
 ): Promise<CleanupResult> {
   const result: CleanupResult = { deleted: 0, bytes: 0, failed: [], skipped: [] };
-  const protectedPath = opts.protect ? path.resolve(opts.protect) : undefined;
+  const protectedPath = opts.protect ? canonical(opts.protect) : undefined;
 
   for (const c of conversations) {
     if (!c.file) {
@@ -109,7 +154,7 @@ export async function deleteArchives(
       continue;
     }
     const file = path.resolve(c.file);
-    if (file === protectedPath) {
+    if (canonical(file) === protectedPath) {
       result.skipped.push({ file, reason: 'this is the conversation running right now' });
       continue;
     }
@@ -120,11 +165,16 @@ export async function deleteArchives(
     let bytes = 0;
     try {
       bytes = fs.statSync(file).size;
+      // Claude keeps a chat's sub-agent transcripts in a folder named after the session:
+      // it goes with the chat, and its weight is part of what was freed.
+      const session = file.endsWith('.jsonl') ? file.slice(0, -'.jsonl'.length) : undefined;
+      const withSession =
+        session && fs.existsSync(session) && fs.lstatSync(session).isDirectory() && insideArchive(session);
+      const sessionBytes = withSession ? folderBytes(session!) : 0;
       await opts.remove(file);
-      // Claude keeps a chat's sub-agent transcripts in a folder named after the session.
-      const subagents = path.join(path.dirname(file), path.basename(file, '.jsonl'));
-      if (fs.existsSync(subagents) && insideArchive(subagents)) {
-        await opts.remove(subagents);
+      if (withSession) {
+        await opts.remove(session!);
+        bytes += sessionBytes;
       }
     } catch (e) {
       result.failed.push({ file, reason: e instanceof Error ? e.message : String(e) });

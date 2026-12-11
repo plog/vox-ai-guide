@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
 import { applicableFixes, Fix, FixContext } from './fixes';
 import { showDoctor } from './panel';
@@ -11,10 +12,12 @@ import {
   localChats,
   SessionUsage,
   crossToolSpend,
-  spendBreakdown,
+  invalidateSpendCache,
+  spendBreakdownCached,
   SpendBreakdown,
   SpendSlice,
 } from './usage';
+import { usd } from './pricing';
 
 /**
  * The sidebar answers two questions and nothing else: am I overspending, and are my keys
@@ -67,6 +70,11 @@ export class DoctorSidebar implements vscode.WebviewViewProvider {
         this.render();
       }
     });
+    view.onDidDispose(() => {
+      if (this.view === view) {
+        this.view = undefined;
+      }
+    });
     this.render();
   }
 
@@ -74,6 +82,7 @@ export class DoctorSidebar implements vscode.WebviewViewProvider {
   refresh(): void {
     this.spendComputed = false;
     this.scanCache = undefined;
+    invalidateSpendCache();
     this.render();
   }
 
@@ -112,8 +121,9 @@ export class DoctorSidebar implements vscode.WebviewViewProvider {
           });
           return;
         case 'refresh':
-          this.spendComputed = false;
-          break;
+          // The ⟳ button promises fresh figures: scan and spend both, not just the spend.
+          this.refresh();
+          return;
         case 'installRemote':
           // The whole flow (self-built vsix, remote write, fallback) lives in extension.ts.
           await vscode.commands.executeCommand('voxAiGuide.installOnRemote');
@@ -135,6 +145,21 @@ export class DoctorSidebar implements vscode.WebviewViewProvider {
     if (!view) {
       return;
     }
+    try {
+      this.renderInto(view);
+    } catch (e) {
+      // A throw here used to leave the previous screen up, silently stale. Say so instead.
+      const msg = e instanceof Error ? e.message : String(e);
+      this.scanCache = undefined;
+      view.webview.html = page(
+        `<p class="warn">Vox AI could not build this screen: ${esc(msg)}</p>` +
+          `<p><button data-cmd="refresh">Try again</button></p>`,
+        view.webview.cspSource,
+      );
+    }
+  }
+
+  private renderInto(view: vscode.WebviewView): void {
     const ctx = this.ctx();
     // A navigation click re-renders but must not re-scan: the answer has not changed
     // because the user changed screens. refresh() is the only invalidation.
@@ -168,7 +193,7 @@ export class DoctorSidebar implements vscode.WebviewViewProvider {
     if (this.screen === 'spend' && !this.spendComputed) {
       this.spendComputed = true;
       this.spend = ctx.workspaceRoot
-        ? spendBreakdown(ctx.workspaceRoot, { longChatThreshold: warnAt() })
+        ? spendBreakdownCached(ctx.workspaceRoot, { longChatThreshold: warnAt() })
         : undefined;
     }
 
@@ -534,7 +559,7 @@ function sliceTone(slice: SpendSlice, dominant: boolean): Tone {
  * the numbers, so the bar itself stays a shape you read in half a second.
  */
 function bars(spend: SpendBreakdown): string {
-  const top = [...spend.slices].sort((a, b) => b.tokens - a.tokens)[0];
+  const top = [...spend.slices].sort((a, b) => b.percent - a.percent)[0];
   const shown = spend.slices.filter((s) => s.percent > 0);
 
   const segments = shown
@@ -550,7 +575,9 @@ function bars(spend: SpendBreakdown): string {
     .map((s) => {
       const tone = sliceTone(s, s === top);
       return `<span class="key"><i class="${tone}"></i>${esc(s.label)}
-        <b class="${tone === 'warn' || tone === 'danger' ? tone : ''}">${s.percent}%</b></span>`;
+        <b class="${tone === 'warn' || tone === 'danger' ? tone : ''}">${s.percent}%</b>${
+          s.usd !== undefined ? ` <span class="dim">${usd(s.usd)}</span>` : ''
+        }</span>`;
     })
     .join('');
 
@@ -674,16 +701,19 @@ function chatRows(spend: SpendBreakdown): string {
   const rows = spend.chats
     .slice(0, 6)
     .map((c) => {
-      const past = Math.round((c.longChatCost / Math.max(1, c.cost)) * 100);
+      const past = c.cost > 0 ? Math.round((c.longChatCost / c.cost) * 100) : 0;
       const hot = past >= 50 && c.peakContext >= spend.longChatThreshold;
       // One line each: share, name, and the single number that decides. The rest is a tooltip.
       return `<div class="row chat" title="${esc(c.label)} — peaked at ${Math.round(
         c.peakContext / 1000,
       )}k${past ? `, ${past}% spent past the threshold` : ''}${
-        c.helperRuns ? `, ${c.helperRuns} helper runs` : ''
-      }">
+        c.helpers.length
+          ? `, helpers: ${c.helpers.map((h) => `${h.runs}× ${h.model} ${usd(h.usd)}`).join(', ')}`
+          : ''
+      }${c.project ? ` — ${c.project}` : ''}">
         ${solo ? '' : `<span class="pct ${hot ? 'warn' : ''}">${c.percent}%</span>`}
         <span class="chat-name">${esc(c.label)}</span>
+        <span class="chat-num">${usd(c.cost)}</span>
         <span class="chat-num ${hot ? 'warn' : 'dim'}">${Math.round(c.peakContext / 1000)}k</span>
       </div>`;
     })
@@ -704,7 +734,7 @@ function chatRows(spend: SpendBreakdown): string {
 
 /** The fixes `culprit()` will offer, so the list below can leave them out. */
 function culpritFixIds(spend: SpendBreakdown, fixes: Fix[]): string[] {
-  const top = [...spend.slices].sort((a, b) => b.tokens - a.tokens)[0];
+  const top = [...spend.slices].sort((a, b) => b.percent - a.percent)[0];
   if (top.label === 'Helper agents') {
     return [fixes.find((f) => f.id === 'explore-on-haiku') ??
       fixes.find((f) => f.id === 'general-purpose-on-sonnet')].filter((f): f is Fix => !!f).map((f) => f.id);
@@ -716,7 +746,7 @@ function culpritFixIds(spend: SpendBreakdown, fixes: Fix[]): string[] {
 }
 
 function culprit(spend: SpendBreakdown, fixes: Fix[]): string {
-  const top = [...spend.slices].sort((a, b) => b.tokens - a.tokens)[0];
+  const top = [...spend.slices].sort((a, b) => b.percent - a.percent)[0];
 
   if (top.label === 'Helper agents') {
     const fix = fixes.find((f) => f.id === 'explore-on-haiku') ?? fixes.find((f) => f.id === 'general-purpose-on-sonnet');
@@ -750,7 +780,7 @@ function culprit(spend: SpendBreakdown, fixes: Fix[]): string {
     let diet = '';
     try {
       const lines = scan(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath)
-        .instructions.filter((f) => f.present && f.loaded && f.lines > 0)
+        .instructions.filter((f) => f.present && f.loaded && f.lines > 0 && !f.onDemand && f.reader !== 'other')
         .reduce((n, f) => n + f.lines, 0);
       if (lines > 200) {
         diet = `<div class="row act" data-panel="settings" role="button" tabindex="0">
@@ -813,6 +843,32 @@ function card(
   </div>`;
 }
 
+/** Warm re-reads vs cold rewrites: the second is what pauses and /clear cost. */
+function cacheSplit(spend: SpendBreakdown): string {
+  const c = spend.cache;
+  const input = c.readUsd + c.writeUsd + c.freshInputUsd;
+  if (!input) {
+    return '';
+  }
+  const rewrite = Math.round((c.writeUsd / input) * 100);
+  const hot = rewrite >= 60 && c.writeUsd >= 1;
+  return `<div class="caption ${hot ? 'warn' : ''}" title="Input side of the bill. Writing the cache happens on the first message and after every pause longer than the cache lifetime; re-reading it is ten times cheaper.">cache: ${usd(
+    c.readUsd,
+  )} re-read · ${usd(c.writeUsd)} rewritten (${rewrite}% of input)${hot ? ' — pauses and /clear are costing you' : ''}</div>`;
+}
+
+/** Money per local day, newest first, empty days skipped. */
+function dayRows(spend: SpendBreakdown): string {
+  const days = spend.byDay.filter((d) => d.usd > 0).reverse();
+  if (days.length < 2) {
+    return '';
+  }
+  return `<div class="caption">${days
+    .slice(0, 7)
+    .map((d) => `${d.day.slice(5)} ${usd(d.usd)}`)
+    .join(' · ')}</div>`;
+}
+
 function spendScreen(
   spend: SpendBreakdown | undefined,
   fixes: Fix[],
@@ -820,13 +876,17 @@ function spendScreen(
 ): string {
   const measured = spend
     ? `<section>
-        <div class="label">LAST ${spend.days} DAYS · CLAUDE</div>
+        <div class="label">LAST ${spend.days} DAYS · CLAUDE · ${usd(spend.usd)}</div>
         ${bars(spend)}
-        <div class="caption" title="Most of the raw volume is the conversation re-read from cache each turn, billed at about a tenth of the full rate. Claude only — other tools have their own rows below.">${
+        <div class="caption" title="List prices per model (voxAiGuide.prices to override). Most of the raw volume is the conversation re-read from cache each turn, billed at about a tenth of the full rate. Claude only — other tools have their own rows below.">${
           spend.sessions
-        } chat${spend.sessions > 1 ? 's' : ''} · ${mtok(spend.rawTokens)} moved ≈ ${mtok(spend.total)} full-price${
+        } chat${spend.sessions > 1 ? 's' : ''} · ${mtok(spend.rawTokens)} moved${
           spend.helperRuns ? ` · ${spend.helperRuns} helper runs` : ''
-        }${spend.partial ? ' · partial' : ''}</div>
+        }${spend.partial ? ' · partial' : ''}${
+          spend.guessedModels.length ? ` · some models priced by family` : ''
+        }</div>
+        ${cacheSplit(spend)}
+        ${dayRows(spend)}
       </section>
       ${chatRows(spend)}
       ${culprit(spend, fixes)}
@@ -987,11 +1047,7 @@ function secretsScreen(findings: Finding[]): string {
 // --- Shell ------------------------------------------------------------------
 
 function nonce(): string {
-  let s = '';
-  for (let i = 0; i < 32; i++) {
-    s += 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)];
-  }
-  return s;
+  return randomBytes(18).toString('base64url');
 }
 
 /**

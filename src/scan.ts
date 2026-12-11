@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { claudeUserDir, countLines, exists, managedDir, readJson } from './paths';
+import { claudeUserDir, countLines, exists, managedDir, projectTranscriptDir, readJson, splitRuleLines } from './paths';
 
 /**
  * Who reads the file. 'other' covers the rest of the ecosystem — Cursor, Windsurf, Cline,
@@ -28,6 +28,8 @@ export interface InstructionFile {
    * nothing until it is used. It is the whole argument for moving bulk out of CLAUDE.md.
    */
   onDemand?: boolean;
+  /** A rules folder counted in two halves: always-on files, and files with a glob. */
+  split?: { field: 'paths' | 'applyTo'; part: 'always' | 'conditional' };
   lines: number;
   note?: string;
 }
@@ -147,23 +149,52 @@ export function mcpSources(workspaceRoot?: string): McpSource[] {
     v && typeof v === 'object' ? Object.keys(v as Record<string, unknown>) : [];
   const out: McpSource[] = [];
 
+  const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+  // ~/.claude.json (inside CLAUDE_CONFIG_DIR when set) keeps personal servers, and per
+  // project the servers added there and the ones switched off with /mcp.
+  const claudeJson = process.env.CLAUDE_CONFIG_DIR
+    ? path.join(claudeUserDir(), '.claude.json')
+    : path.join(os.homedir(), '.claude.json');
+  const personal = readJson(claudeJson);
+  const projects = personal.projects as Record<string, Record<string, unknown>> | undefined;
+  const here = workspaceRoot ? projects?.[workspaceRoot] : undefined;
+  const switchedOff = new Set(list(here?.disabledMcpServers));
+
   if (workspaceRoot) {
+    // A committed .mcp.json server only runs once approved: the approval lists live in the
+    // Claude settings layers and in ~/.claude.json. Counting refused servers as loaded made
+    // the "too many tools" warning fire on servers that never start.
+    const layers = [
+      readJson(path.join(workspaceRoot, '.claude', 'settings.local.json')),
+      readJson(path.join(workspaceRoot, '.claude', 'settings.json')),
+      readJson(path.join(claudeUserDir(), 'settings.json')),
+      here ?? {},
+    ];
+    const enabled = new Set(layers.flatMap((l) => list(l.enabledMcpjsonServers)));
+    const disabled = new Set(layers.flatMap((l) => list(l.disabledMcpjsonServers)));
+    const enableAll = layers.some((l) => l.enableAllProjectMcpServers === true);
     const projMcp = path.join(workspaceRoot, '.mcp.json');
-    out.push({ label: 'Project .mcp.json (Claude, committed)', file: projMcp, servers: names(readJson(projMcp).mcpServers) });
+    const declared = names(readJson(projMcp).mcpServers);
+    const active = declared.filter(
+      (n) => !disabled.has(n) && !switchedOff.has(n) && (enableAll || enabled.has(n) || enabled.size === 0),
+    );
+    const refused = declared.length - active.length;
+    out.push({
+      label: `Project .mcp.json (Claude, committed${refused ? `, ${refused} not enabled` : ''})`,
+      file: projMcp,
+      servers: active,
+    });
     const vscodeMcp = path.join(workspaceRoot, '.vscode', 'mcp.json');
     out.push({ label: '.vscode/mcp.json (Copilot)', file: vscodeMcp, servers: names(readJson(vscodeMcp).servers) });
   }
 
-  const claudeJson = path.join(os.homedir(), '.claude.json');
-  const personal = readJson(claudeJson);
   const global = names(personal.mcpServers);
-  // ~/.claude.json also keeps per-project server lists; only this workspace's matters here.
-  const projects = personal.projects as Record<string, { mcpServers?: unknown }> | undefined;
-  const perProject = workspaceRoot ? names(projects?.[workspaceRoot]?.mcpServers) : [];
+  const perProject = names(here?.mcpServers);
   out.push({
     label: 'Personal ~/.claude.json (Claude, all projects)',
     file: claudeJson,
-    servers: [...new Set([...global, ...perProject])],
+    servers: [...new Set([...global, ...perProject])].filter((n) => !switchedOff.has(n)),
   });
 
   return out;
@@ -198,6 +229,36 @@ export function codexInfo(): CodexInfo {
   return info;
 }
 
+/** Folders never worth walking for instruction files: dependencies, builds, VCS. */
+const SKIP_DIRS = new Set(['node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'venv', '__pycache__']);
+
+/** `name` in subfolders of `root` (not the root itself), a few levels deep, bounded. */
+function findNested(root: string, name: string, maxDepth = 4, limit = 50): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth || found.length >= limit) {
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.isDirectory() && !e.name.startsWith('.') && !SKIP_DIRS.has(e.name)) {
+        const sub = path.join(dir, e.name);
+        if (exists(path.join(sub, name))) {
+          found.push(path.join(sub, name));
+        }
+        walk(sub, depth + 1);
+      }
+    }
+  };
+  walk(root, 1);
+  return found;
+}
+
 /**
  * Lists both tools' instruction locations and says, for each, whether it exists AND
  * whether it is actually loaded (several depend on a VSCode setting).
@@ -217,6 +278,11 @@ export function scan(workspaceRoot?: string): ScanResult {
   const useNestedAgentsMd = effective('chat.useNestedAgentsMdFiles') === true;
 
   const ws = (rel: string) => (workspaceRoot ? path.join(workspaceRoot, rel) : '');
+  const nestedAgents = workspaceRoot ? findNested(workspaceRoot, 'AGENTS.md') : [];
+  // Claude's memory index for this very project, when it has written one.
+  const transcripts = workspaceRoot ? projectTranscriptDir(workspaceRoot) : undefined;
+  const memoryCandidate = transcripts ? path.join(transcripts, 'memory', 'MEMORY.md') : undefined;
+  const memoryFile = memoryCandidate && exists(memoryCandidate) ? memoryCandidate : undefined;
 
   const raw: Array<Omit<InstructionFile, 'present' | 'lines'>> = [
     {
@@ -237,8 +303,18 @@ export function scan(workspaceRoot?: string): ScanResult {
       label: 'Personal rules',
       file: path.join(home, 'rules'),
       reader: 'claude',
-      scope: 'You, all projects (.md files in the folder)',
+      scope: 'You, all projects — rules without `paths:`, sent every turn',
       loaded: true,
+      split: { field: 'paths', part: 'always' },
+    },
+    {
+      label: 'Personal rules (by `paths:`)',
+      file: path.join(home, 'rules'),
+      reader: 'claude',
+      scope: 'You, all projects — load only when a matching file is in play',
+      loaded: true,
+      onDemand: true,
+      split: { field: 'paths', part: 'conditional' },
     },
     {
       label: 'Project CLAUDE.md',
@@ -266,8 +342,18 @@ export function scan(workspaceRoot?: string): ScanResult {
       label: 'Project rules',
       file: ws('.claude/rules'),
       reader: 'claude',
-      scope: 'Team — loadable by glob via `paths:`',
+      scope: 'Team — rules without `paths:`, sent every turn',
       loaded: true,
+      split: { field: 'paths', part: 'always' },
+    },
+    {
+      label: 'Project rules (by `paths:`)',
+      file: ws('.claude/rules'),
+      reader: 'claude',
+      scope: 'Team — load only when a matching file is in play',
+      loaded: true,
+      onDemand: true,
+      split: { field: 'paths', part: 'conditional' },
     },
     {
       label: 'Copilot instructions',
@@ -277,11 +363,21 @@ export function scan(workspaceRoot?: string): ScanResult {
       loaded: true,
     },
     {
+      label: 'Copilot instructions (`applyTo: **`)',
+      file: ws('.github/instructions'),
+      reader: 'copilot',
+      scope: 'Team — applies to every file, so sent every turn',
+      loaded: true,
+      split: { field: 'applyTo', part: 'always' },
+    },
+    {
       label: 'Targeted Copilot instructions',
       file: ws('.github/instructions'),
       reader: 'copilot',
-      scope: 'Team — by glob via `applyTo:`',
+      scope: 'Team — attached only for files matching `applyTo:`',
       loaded: true,
+      onDemand: true,
+      split: { field: 'applyTo', part: 'conditional' },
     },
     {
       label: 'AGENTS.md',
@@ -294,11 +390,14 @@ export function scan(workspaceRoot?: string): ScanResult {
     },
     {
       label: 'Nested AGENTS.md',
-      file: ws('AGENTS.md (sous-dossiers)'),
+      file: nestedAgents[0] ?? ws('AGENTS.md (subfolders)'),
       reader: 'copilot',
-      scope: 'Subfolders, experimental',
+      scope: nestedAgents.length
+        ? `Subfolders, experimental — ${nestedAgents.length} found, joins the prompt when you work under it`
+        : 'Subfolders, experimental',
       gatedBy: 'chat.useNestedAgentsMdFiles',
       loaded: useNestedAgentsMd,
+      onDemand: true,
     },
     // Loaded on demand. Claude Code keeps only the name and description of each skill,
     // sub-agent and command in the always-on context; the body arrives when one is used.
@@ -369,7 +468,7 @@ export function scan(workspaceRoot?: string): ScanResult {
     },
     {
       label: "Claude's automatic memory",
-      file: path.join(home, 'projects', '<project>', 'memory', 'MEMORY.md'),
+      file: memoryFile ?? path.join(home, 'projects', '<project>', 'memory', 'MEMORY.md'),
       reader: 'claude',
       scope: 'Written by Claude — first 200 lines loaded',
       loaded: true,
@@ -398,11 +497,19 @@ export function scan(workspaceRoot?: string): ScanResult {
     // Descriptive entries (paths with <project> or parentheses) cannot be tested.
     const testable = r.file !== '' && !r.file.includes('<') && !r.file.includes('(');
     const present = testable ? exists(r.file) : false;
-    return {
-      ...r,
-      present,
-      lines: present && !r.file.endsWith('rules') && !r.file.endsWith('instructions') ? countLines(r.file) : 0,
-    };
+    let lines = present ? countLines(r.file) : 0;
+    if (r.split) {
+      // One folder, two entries: each counts only its own kind of file, and is "present"
+      // only when it has some — an empty half would read as a file that loads nothing.
+      lines = present ? splitRuleLines(r.file, r.split.field)[r.split.part] : 0;
+      return { ...r, present: present && lines > 0, lines };
+    }
+    if (r.file === memoryFile) {
+      lines = Math.min(lines, 200); // Claude loads the first 200 lines of its memory index
+    } else if (r.label === 'Nested AGENTS.md') {
+      lines = nestedAgents.reduce((n, f) => n + countLines(f), 0);
+    }
+    return { ...r, present, lines };
   });
 
   const settings: SettingsLayer[] = [
@@ -428,7 +535,9 @@ function warnings(workspaceRoot: string | undefined, files: InstructionFile[]): 
   const out: string[] = [];
   const find = (label: string) => files.find((f) => f.label === label);
 
-  const claudeMd = find('Project CLAUDE.md');
+  const rootClaudeMd = find('Project CLAUDE.md');
+  // Claude Code reads ./CLAUDE.md or ./.claude/CLAUDE.md: either one counts as "a CLAUDE.md".
+  const claudeMd = rootClaudeMd?.present ? rootClaudeMd : find('Project CLAUDE.md (.claude/ variant)') ?? rootClaudeMd;
   const agentsMd = find('AGENTS.md');
   const copilotMd = find('Copilot instructions');
 
@@ -450,16 +559,17 @@ function warnings(workspaceRoot: string | undefined, files: InstructionFile[]): 
   if (userClaudeMd?.present && userClaudeMd.lines > 200) {
     out.push(
       `Your personal CLAUDE.md is ${userClaudeMd.lines} lines, re-sent on every turn of every project. ` +
-        'Move what is not always relevant into `~/.claude/rules/`.',
+        'Move what is not always relevant into `~/.claude/rules/<topic>.md` with a `paths:` glob — ' +
+        'a rule without one is re-sent on every turn just the same.',
     );
   }
 
-  const projClaudeMd = claudeMd?.present ? claudeMd : find('Project CLAUDE.md (.claude/ variant)');
-  if (projClaudeMd?.present && projClaudeMd.lines > 200) {
+  if (claudeMd?.present && claudeMd.lines > 200) {
     out.push(
-      `The project CLAUDE.md is ${projClaudeMd.lines} lines, re-sent on every turn. Guidance that only ` +
-        'concerns some files belongs in `.github/instructions/*.instructions.md`, whose `applyTo:` glob ' +
-        'loads it only for those files.',
+      `The project CLAUDE.md is ${claudeMd.lines} lines, re-sent on every turn. Guidance that only ` +
+        'concerns some files belongs in `.claude/rules/<topic>.md` with a `paths:` glob (Claude) or ' +
+        '`.github/instructions/*.instructions.md` with an `applyTo:` glob (Copilot): each loads only ' +
+        'for the files it names.',
     );
   }
 

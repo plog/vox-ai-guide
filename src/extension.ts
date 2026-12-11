@@ -1,19 +1,29 @@
+import * as fs from 'fs';
 import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { deployToRemote } from './deploy';
-import { initPanel, showDoctor } from './panel';
+import { initPanel, refreshPanel, showDoctor } from './panel';
+import { nextTurnInputUsd, setPriceOverrides, usd } from './pricing';
 import { scanTranscripts } from './secrets';
 import { DoctorSidebar } from './sidebar';
 import { CleanupGroup, deleteArchives, groupForCleanup, humanBytes, shortPath } from './cleanup';
-import { openChatTabs } from './claudeTabs';
-import { CACHE_TTL_MS, canCompactHere, compactSession } from './compact';
+import { openChatTabs, setWorkspaceStorage } from './claudeTabs';
+import { cacheTtlMs, canCompactHere, compactSession } from './compact';
 import {
   Conversation,
   conversationById,
   currentUsage,
   recentConversations,
   recentSessions,
+  invalidateSpendCache,
   SessionBrief,
+  allClaudeTranscriptDirs,
+  isExpensiveModel,
+  chatLabelOf,
+  chatTotalUsd,
+  spendBreakdownCached,
+  startOfToday,
   subagentCount,
 } from './usage';
 
@@ -21,6 +31,12 @@ let status: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 let sidebar: DoctorSidebar;
 let log: vscode.OutputChannel;
+/** Global state: which budget warnings were already shown, so a window reload does not repeat them. */
+let globalState: vscode.Memento;
+const BUDGET_KEY = 'voxAiGuide.budgetWarned';
+const SESSION_BUDGET_KEY = 'voxAiGuide.sessionBudgetWarned';
+const RUNAWAY_KEY = 'voxAiGuide.runawayWarned';
+const HELPER_MODEL_KEY = 'voxAiGuide.helperModelWarned';
 
 /** Chats already offered a compaction at resume, by `id@lastActivity`: one offer per pause. */
 const offeredCompact = new Set<string>();
@@ -72,6 +88,9 @@ export function activate(ctx: vscode.ExtensionContext): void {
   // Per folder, not global: a pinned chat belongs to the project it was opened in.
   memento = ctx.workspaceState;
   pinnedId = memento.get<string>(PIN_KEY);
+  globalState = ctx.globalState;
+  setWorkspaceStorage(ctx.storageUri?.fsPath);
+  setPriceOverrides(vscode.workspace.getConfiguration('voxAiGuide').get('prices'));
 
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   status.command = 'voxAiGuide.sessions';
@@ -99,7 +118,10 @@ export function activate(ctx: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('voxAiGuide.showUsage', () => refresh(true)),
     vscode.commands.registerCommand('voxAiGuide.checkTranscripts', checkTranscripts),
     vscode.commands.registerCommand('voxAiGuide.cleanup', cleanupArchives),
-    vscode.commands.registerCommand('voxAiGuide.refresh', () => sidebar.home()),
+    vscode.commands.registerCommand('voxAiGuide.refresh', () => {
+      sidebar.home();
+      refreshPanel();
+    }),
     vscode.commands.registerCommand('voxAiGuide.installOnRemote', async () => {
       if (await installOnRemote(ctx)) {
         sidebar.remoteInstalled();
@@ -108,26 +130,69 @@ export function activate(ctx: vscode.ExtensionContext): void {
     // Switching chats writes nothing to disk, so the 20 s tick would never notice it.
     vscode.window.tabGroups.onDidChangeTabs(() => refresh(false)),
     vscode.window.tabGroups.onDidChangeTabGroups(() => refresh(false)),
+    // Saves cover the user-level files (~/.claude, user settings) the watcher below cannot.
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (WATCHED.test(doc.fileName)) {
-        sidebar.refresh();
+        rescanSoon();
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      invalidateSpendCache();
+      refresh(false);
+      rescanSoon();
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('voxAiGuide.prices')) {
+        setPriceOverrides(vscode.workspace.getConfiguration('voxAiGuide').get('prices'));
+        invalidateSpendCache();
+      }
+      if (e.affectsConfiguration('voxAiGuide') || e.affectsConfiguration('chat') || e.affectsConfiguration('github.copilot')) {
+        refresh(false);
+        rescanSoon();
       }
     }),
   );
 
+  // Instruction and settings files change outside the editor too: a git pull, a branch
+  // switch, Claude Code writing its own settings. Debounced: a checkout touches many at once.
+  const watcher = vscode.workspace.createFileSystemWatcher(
+    '**/{CLAUDE.md,CLAUDE.local.md,AGENTS.md,.mcp.json,.claude/**,.github/copilot-instructions.md,.github/instructions/**,.vscode/settings.json,.vscode/mcp.json,.gitignore}',
+  );
+  watcher.onDidCreate(rescanSoon);
+  watcher.onDidChange(rescanSoon);
+  watcher.onDidDelete(rescanSoon);
+  ctx.subscriptions.push(watcher, { dispose: () => rescanTimer && clearTimeout(rescanTimer) });
+
   void remoteFallbackNotice(ctx);
 
   refresh(false);
+  checkBudgets();
   // The status bar follows the session closely (one file read); the sidebar re-runs a full
   // scan with git subprocesses, so only every quarter of an hour — or on demand.
   let ticks = 0;
   timer = setInterval(() => {
     refresh(false);
+    checkBudgets();
+    checkRunaway();
     if (++ticks % 45 === 0) {
       sidebar.refresh();
     }
   }, 20_000);
   ctx.subscriptions.push({ dispose: () => timer && clearInterval(timer) });
+}
+
+let rescanTimer: NodeJS.Timeout | undefined;
+
+/** Sidebar and panel re-scan once things settle: one pass for a burst of changes. */
+function rescanSoon(): void {
+  if (rescanTimer) {
+    clearTimeout(rescanTimer);
+  }
+  rescanTimer = setTimeout(() => {
+    rescanTimer = undefined;
+    sidebar.refresh();
+    refreshPanel();
+  }, 750);
 }
 
 /**
@@ -452,16 +517,23 @@ async function checkTranscripts(): Promise<void> {
     { location: vscode.ProgressLocation.Notification, title: 'Vox AI: scanning transcripts…' },
     async () => scanTranscripts(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath),
   );
+  const read = r.filesScanned - r.unreadable;
+  const coverage = r.truncated
+    ? ` Scan incomplete: ${read} of ${r.filesFound} log(s) read in full, newest first — the rest were not checked.`
+    : '';
   if (!r.filesWithSecrets) {
-    vscode.window.showInformationMessage(
-      `Vox AI: no credentials spotted in ${r.filesScanned} conversation log(s).`,
-    );
+    if (r.truncated) {
+      vscode.window.showWarningMessage(`Vox AI: no credentials in the logs read so far.${coverage}`);
+    } else {
+      vscode.window.showInformationMessage(`Vox AI: no credentials spotted in ${read} conversation log(s).`);
+    }
     return;
   }
   vscode.window.showWarningMessage(
-    `Vox AI: ${r.filesWithSecrets} of ${r.filesScanned} conversation log(s) contain credentials ` +
+    `Vox AI: ${r.filesWithSecrets} of ${read} conversation log(s) read contain credentials ` +
       `(${r.kinds.join(', ')}) — ${r.tools.join(', ')}. These files sit on your disk: clearing a ` +
-      'chat erases nothing. Revoke the keys involved, then delete the logs.',
+      'chat erases nothing. Revoke the keys involved, then delete the logs.' +
+      coverage,
   );
 }
 
@@ -607,6 +679,7 @@ function refresh(verbose: boolean): void {
   const threshold = cfg.get<number>('statusBar.warnAtTokens') ?? 150_000;
   const k = Math.round(usage.contextTokens / 1000);
   const hot = usage.contextTokens >= threshold;
+  const money = spendSignals(usage, threshold);
 
   // The figure alone, with no decorative icon: `$(symbol-namespace)` drew a `{ }` that means
   // "namespace" in every other VSCode surface and nothing at all here. Only the two icons
@@ -632,11 +705,17 @@ function refresh(verbose: boolean): void {
         ? `Past ${Math.round(threshold / 1000)}k, every turn resends this whole history. ` +
           'Click for the chat list and a ready-to-paste `/compact`.'
         : 'Click for the list of recent chats, each with its own counter.',
+      ...(money.lines.length ? ['', ...money.lines] : []),
     ].join('\n'),
   );
-  status.backgroundColor = hot
-    ? new vscode.ThemeColor('statusBarItem.warningBackground')
-    : undefined;
+  if (money.over) {
+    status.text += ' $(alert)';
+  }
+  status.backgroundColor = money.over
+    ? new vscode.ThemeColor('statusBarItem.errorBackground')
+    : hot || money.warn
+      ? new vscode.ThemeColor('statusBarItem.warningBackground')
+      : undefined;
   status.show();
 
   if (live && hot && usage.file) {
@@ -649,6 +728,240 @@ function refresh(verbose: boolean): void {
 }
 
 /**
+ * The money side of the status bar: what the next message will cost on its input side,
+ * how long the cache stays warm, what this chat and today have cost, against the budgets.
+ * Dollars at list prices — an estimate of API cost; on a subscription, a measure of weight.
+ */
+function spendSignals(usage: Conversation, threshold: number): { lines: string[]; warn: boolean; over: boolean } {
+  const cfg = vscode.workspace.getConfiguration('voxAiGuide');
+  const lines: string[] = [];
+  let warn = false;
+  let over = false;
+  if (usage.tool !== 'Claude') {
+    return { lines, warn, over };
+  }
+
+  if (usage.lastReplyAt) {
+    const ttl = cacheTtlMs(usage.cacheTtl);
+    const left = ttl - (Date.now() - usage.lastReplyAt.getTime());
+    const warm = left > 0;
+    const cost = usd(nextTurnInputUsd(usage.contextTokens, usage.model, warm, usage.cacheTtl ?? '5m'));
+    lines.push(
+      warm
+        ? `Next message: ≈ ${cost} to re-read the history — cache warm for ${Math.ceil(left / 60_000)} more min`
+        : usage.cacheTtl
+          ? `Next message: ≈ ${cost} — the cache has expired, the whole history is written again`
+          : `Next message: up to ≈ ${cost} — the cache may have expired (its lifetime is not recorded)`,
+    );
+  }
+
+  const sessionBudget = cfg.get<number>('budget.sessionUsd') ?? 0;
+  try {
+    const chat = usage.file ? chatTotalUsd(usage.file) : undefined;
+    if (chat && chat.usd > 0) {
+      lines.push(
+        `This chat so far: ${chat.complete ? '' : 'at least '}${usd(chat.usd)}, helpers included` +
+          (sessionBudget > 0 ? ` — ${usd(sessionBudget)} budget` : ''),
+      );
+      if (sessionBudget > 0 && chat.usd >= sessionBudget * 0.8) {
+        warn = true;
+        over ||= chat.usd >= sessionBudget;
+      }
+    }
+  } catch (e) {
+    log.appendLine(`spend (chat): ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  const daily = cfg.get<number>('budget.dailyUsd') ?? 0;
+  if (daily > 0) {
+    try {
+      const today = spendBreakdownCached(undefined, { since: startOfToday(), everywhere: true });
+      const spent = today?.usd ?? 0;
+      lines.push(
+        `Today, every project: ${today?.partial ? 'at least ' : ''}${usd(spent)} of ${usd(daily)} budget` +
+          (today?.partial ? ' (partial read)' : ''),
+      );
+      over ||= spent >= daily;
+      warn ||= spent >= daily * 0.8;
+    } catch (e) {
+      log.appendLine(`spend (today): ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { lines, warn, over };
+}
+
+/**
+ * Budgets are checked on their own clock, whatever the status bar shows or whether it is shown
+ * at all: an alert that depends on which chat happens to be on screen is not an alert.
+ */
+function checkBudgets(): void {
+  const cfg = vscode.workspace.getConfiguration('voxAiGuide');
+  const daily = cfg.get<number>('budget.dailyUsd') ?? 0;
+  if (daily > 0) {
+    try {
+      const today = spendBreakdownCached(undefined, { since: startOfToday(), everywhere: true });
+      const spent = today?.usd ?? 0;
+      if (spent >= daily * 0.8) {
+        warnBudgetOnce('day', spent >= daily ? 100 : 80, spent, daily, !!today?.partial);
+      }
+    } catch (e) {
+      log.appendLine(`budget (today): ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  const perChat = cfg.get<number>('budget.sessionUsd') ?? 0;
+  if (perChat > 0) {
+    const recent = Date.now() - 3_600_000;
+    for (const dir of allClaudeTranscriptDirs()) {
+      let names: string[];
+      try {
+        names = fs.readdirSync(dir).filter((n) => n.endsWith('.jsonl'));
+      } catch {
+        continue;
+      }
+      for (const n of names) {
+        const file = path.join(dir, n);
+        try {
+          if (fs.statSync(file).mtimeMs < recent) {
+            continue;
+          }
+          const t = chatTotalUsd(file);
+          if (t && t.usd >= perChat * 0.8) {
+            warnBudgetOnce(file, t.usd >= perChat ? 100 : 80, t.usd, perChat, !t.complete);
+          }
+        } catch (e) {
+          log.appendLine(`budget (chat): ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    }
+  }
+}
+
+let lastRunawayCheck = 0;
+
+/**
+ * Two things a daily budget sees too late: spend that suddenly runs away (a loop, a swarm of
+ * helpers, a huge context re-sent turn after turn), and helpers quietly running on the most
+ * expensive model. Both read the last 15 minutes, every project, once a minute.
+ */
+function checkRunaway(): void {
+  if (Date.now() - lastRunawayCheck < 60_000) {
+    return;
+  }
+  lastRunawayCheck = Date.now();
+  const cfg = vscode.workspace.getConfiguration('voxAiGuide');
+  const rate = cfg.get<number>('budget.hourlyRateUsd') ?? 25;
+  const helpersAlert = cfg.get<boolean>('alerts.expensiveHelpers') !== false;
+  if (rate <= 0 && !helpersAlert) {
+    return;
+  }
+  const windowMs = 15 * 60_000;
+  let recent;
+  try {
+    // Rounded to the minute so the 60 s memo is shared with nothing stale.
+    const since = Math.floor(Date.now() / 60_000) * 60_000 - windowMs;
+    recent = spendBreakdownCached(undefined, { since, everywhere: true });
+  } catch (e) {
+    log.appendLine(`runaway: ${e instanceof Error ? e.message : String(e)}`);
+    return;
+  }
+  if (!recent) {
+    return;
+  }
+
+  const perHour = recent.usd * (3_600_000 / windowMs);
+  if (rate > 0 && perHour >= rate) {
+    const hour = new Date().toISOString().slice(0, 13);
+    const done = globalState.get<string[]>(RUNAWAY_KEY, []).slice(-50);
+    if (!done.includes(hour)) {
+      void globalState.update(RUNAWAY_KEY, [...done, hour]);
+      const top = [...recent.chats].sort((a, b) => b.cost - a.cost)[0];
+      const where = top
+        ? ` Most of it: “${chatLabelOf(top.file)}” (${usd(top.cost)}` +
+          (top.helperRuns ? `, ${top.helperRuns} helper run${top.helperRuns > 1 ? 's' : ''}` : '') +
+          ').'
+        : '';
+      void vscode.window
+        .showWarningMessage(
+          `Vox AI: Claude spend is running at ≈ ${usd(perHour)}/hour — ` +
+            `${recent.partial ? 'at least ' : ''}${usd(recent.usd)} in the last 15 minutes, past your ` +
+            `${usd(rate)}/hour alert.${where}`,
+          'See where it went',
+          'Change the threshold',
+        )
+        .then((c) => {
+          if (c === 'See where it went') {
+            showDoctor({ mode: 'map', tab: 'report' });
+          } else if (c === 'Change the threshold') {
+            void vscode.commands.executeCommand('workbench.action.openSettings', 'voxAiGuide.budget.hourlyRateUsd');
+          }
+        });
+    }
+  }
+
+  if (helpersAlert) {
+    const warned = globalState.get<string[]>(HELPER_MODEL_KEY, []).slice(-200);
+    for (const chat of recent.chats) {
+      const costly = chat.helpers.filter((h) => isExpensiveModel(h.model));
+      const spent = costly.reduce((n, h) => n + h.usd, 0);
+      if (spent < 0.5 || warned.includes(chat.file)) {
+        continue;
+      }
+      warned.push(chat.file);
+      void globalState.update(HELPER_MODEL_KEY, warned);
+      const models = [...new Set(costly.map((h) => h.model.replace(/^claude-/, '')))].join(', ');
+      void vscode.window
+        .showWarningMessage(
+          `Vox AI: helper agents in “${chatLabelOf(chat.file)}” run on ${models} — ` +
+            `${usd(spent)} in the last 15 minutes. Lookups and searches rarely need it: a small model ` +
+            'does them for a fraction of the price.',
+          'Use a small model',
+        )
+        .then((c) => {
+          if (c === 'Use a small model') {
+            showDoctor({ mode: 'review', fixId: 'explore-on-haiku' });
+          }
+        });
+      break; // one at a time
+    }
+  }
+}
+
+/**
+ * One notification per level, per day for the daily budget, per chat for the session one —
+ * across reloads. The budget is part of the key: raising it re-arms the alert.
+ */
+function warnBudgetOnce(scope: 'day' | string, level: 80 | 100, spent: number, budget: number, partial: boolean): void {
+  const day = new Date(startOfToday()).toISOString().slice(0, 10);
+  const store = scope === 'day' ? BUDGET_KEY : SESSION_BUDGET_KEY;
+  const id = scope === 'day' ? day : scope;
+  const key = `${id}:${budget}:${level}`;
+  const all = globalState.get<string[]>(store, []);
+  const kept = scope === 'day' ? all.filter((k) => k.startsWith(day)) : all.slice(-200);
+  if (kept.includes(key) || (level === 80 && kept.includes(`${id}:${budget}:100`))) {
+    return;
+  }
+  void globalState.update(store, [...kept, key]);
+  const amount = `${partial ? 'at least ' : ''}${usd(spent)}`;
+  const what =
+    scope === 'day'
+      ? `today's Claude spend is ${amount}`
+      : `the chat “${chatLabelOf(scope)}” has cost ${amount} so far, helpers included,`;
+  const budgetName = scope === 'day' ? 'daily' : 'per-chat';
+  const text =
+    (level === 100
+      ? `Vox AI: ${what} past your ${usd(budget)} ${budgetName} budget`
+      : `Vox AI: ${what} 80% of your ${usd(budget)} ${budgetName} budget`) +
+    ` (list prices${scope === 'day' ? ', every project' : ''}${partial ? '; not every file could be read in time' : ''}).`;
+  const show = level === 100 ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+  void show(text, 'See where it went').then((c) => {
+    if (c === 'See where it went') {
+      showDoctor({ mode: 'map', tab: 'report' });
+    }
+  });
+}
+
+/**
  * The one moment compacting pays for sure: a heavy chat brought back on screen after its
  * prompt cache expired. Its next message would re-read the whole history at full price;
  * compacting now costs about that once, and every following turn starts from the summary.
@@ -656,11 +969,16 @@ function refresh(verbose: boolean): void {
  */
 function offerCompactOnResume(chat: Conversation & { file: string }): void {
   const cfg = vscode.workspace.getConfiguration('voxAiGuide');
-  const idle = Date.now() - chat.lastActivity.getTime();
-  const key = `${chat.id}@${chat.lastActivity.getTime()}`;
+  // The cache clock starts at the model's last answer, not at the file's mtime: a tool
+  // result or a hook can touch the file long after the last cached write.
+  const since = (chat.lastReplyAt ?? chat.lastActivity).getTime();
+  const idle = Date.now() - since;
+  const after = cfg.get<number>('compactOnResume.afterMinutes') ?? 0;
+  const ttl = after > 0 ? after * 60_000 : cacheTtlMs(chat.cacheTtl);
+  const key = `${chat.id}@${since}`;
   if (
     cfg.get<boolean>('compactOnResume.enabled') === false ||
-    idle < CACHE_TTL_MS ||
+    idle < ttl ||
     offeredCompact.has(key) ||
     !canCompactHere(chat.file)
   ) {
@@ -669,11 +987,13 @@ function offerCompactOnResume(chat: Conversation & { file: string }): void {
   offeredCompact.add(key);
 
   const k = Math.round(chat.contextTokens / 1000);
-  const hours = Math.floor(idle / CACHE_TTL_MS);
+  const mins = Math.floor(idle / 60_000);
+  const quiet = mins >= 120 ? `${Math.floor(mins / 60)} hours` : mins >= 60 ? 'over an hour' : `${mins} minutes`;
   void vscode.window
     .showInformationMessage(
-      `Vox AI: this chat has been idle ${hours > 1 ? `${hours} hours` : 'over an hour'}, so its cache ` +
-        `has expired. Your next message would re-read all ${k}k tokens at full price. Compact it first?`,
+      `Vox AI: this chat has been idle ${quiet}, so its cache ` +
+        `${chat.cacheTtl || after > 0 ? 'has' : 'has probably'} expired. Your next message would write all ${k}k tokens back into it ` +
+        `(≈ ${usd(nextTurnInputUsd(chat.contextTokens, chat.model, false, chat.cacheTtl ?? '5m'))}). Compact it first?`,
       'Compact now',
       'Not now',
     )

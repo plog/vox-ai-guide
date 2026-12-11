@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { claudeUserDir } from './paths';
 
 /**
  * Every AI tool leaves traces on the machine, and each one invents its own layout.
@@ -52,10 +53,15 @@ export const AI_TOOLS: AiTool[] = [
       { kind: 'instructions', base: 'home', rel: '.claude/CLAUDE.md' },
       { kind: 'instructions', base: 'home', rel: '.claude/rules/*.md' },
       { kind: 'config', base: 'home', rel: '.claude/agents/*.md' },
+      { kind: 'config', base: 'home', rel: '.claude/commands/*.md' },
+      { kind: 'config', base: 'home', rel: '.claude/skills/*.md' },
       { kind: 'instructions', base: 'workspace', rel: 'CLAUDE.md' },
       { kind: 'instructions', base: 'workspace', rel: 'CLAUDE.local.md' },
       { kind: 'instructions', base: 'workspace', rel: '.claude/CLAUDE.md' },
       { kind: 'instructions', base: 'workspace', rel: '.claude/rules/*.md' },
+      { kind: 'config', base: 'workspace', rel: '.claude/agents/*.md' },
+      { kind: 'config', base: 'workspace', rel: '.claude/commands/*.md' },
+      { kind: 'config', base: 'workspace', rel: '.claude/skills/*.md' },
       { kind: 'config', base: 'workspace', rel: '.claude/settings.json' },
       { kind: 'config', base: 'workspace', rel: '.claude/settings.local.json' },
       { kind: 'config', base: 'workspace', rel: '.mcp.json', note: 'designed to be committed' },
@@ -176,27 +182,77 @@ export const AI_TOOLS: AiTool[] = [
 
 // --- Resolution -------------------------------------------------------------
 
-/** Expands the one `*` segment we support. Returns real paths only. */
+const SKIP = new Set(['node_modules', '.git']);
+
+/**
+ * Expands the one `*` segment we support. The match goes down sub-folders too
+ * (`.claude/rules/frontend/api.md`, `.github/instructions/web/*.md` are loaded as well) and
+ * follows symlinks, which is how shared rule sets are usually wired in. Returns real files only.
+ */
 function expand(base: string, rel: string): string[] {
   const star = rel.indexOf('*');
   if (star < 0) {
     const p = path.join(base, rel);
-    return fs.existsSync(p) ? [p] : [];
+    try {
+      return fs.statSync(p).isFile() ? [p] : [];
+    } catch {
+      return [];
+    }
   }
 
   const dir = path.join(base, path.dirname(rel));
-  const pattern = path.basename(rel);
-  const [prefix, suffix] = pattern.split('*');
-  try {
-    return fs
-      .readdirSync(dir, { withFileTypes: true })
-      .filter(
-        (e) => e.isFile() && e.name.startsWith(prefix ?? '') && e.name.endsWith(suffix ?? ''),
-      )
-      .map((e) => path.join(dir, e.name));
-  } catch {
-    return [];
+  const [prefix, suffix] = path.basename(rel).split('*');
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const walk = (d: string, depth: number): void => {
+    let real: string;
+    try {
+      real = fs.realpathSync(d);
+    } catch {
+      return;
+    }
+    if (depth > 4 || seen.has(real) || out.length >= 200) {
+      return;
+    }
+    seen.add(real);
+    let names: string[];
+    try {
+      names = fs.readdirSync(d);
+    } catch {
+      return;
+    }
+    for (const name of names.sort()) {
+      if (SKIP.has(name)) {
+        continue;
+      }
+      const p = path.join(d, name);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(p, depth + 1);
+      } else if (st.isFile() && name.startsWith(prefix ?? '') && name.endsWith(suffix ?? '')) {
+        out.push(p);
+      }
+    }
+  };
+  walk(dir, 0);
+  return out;
+}
+
+/** `~/.claude/...` and `~/.claude.json` move inside CLAUDE_CONFIG_DIR when it is set. */
+function homeRoot(rel: string): { root: string; rel: string } {
+  const home = os.homedir();
+  if (rel === '.claude' || rel.startsWith('.claude/')) {
+    return { root: claudeUserDir(), rel: rel.slice('.claude/'.length) || '.' };
   }
+  if (rel === '.claude.json' && process.env.CLAUDE_CONFIG_DIR?.trim()) {
+    return { root: claudeUserDir(), rel };
+  }
+  return { root: home, rel };
 }
 
 export interface Trace {
@@ -222,16 +278,14 @@ export interface DetectedTool {
  * no tool list to maintain in the UI, no path repeated across modules.
  */
 export function detectTraces(workspaceRoot?: string): DetectedTool[] {
-  const home = os.homedir();
-
   return AI_TOOLS.map((tool) => {
     const traces: Trace[] = [];
     for (const p of tool.traces) {
-      const root = p.base === 'home' ? home : workspaceRoot;
-      if (!root) {
+      const at = p.base === 'home' ? homeRoot(p.rel) : workspaceRoot ? { root: workspaceRoot, rel: p.rel } : undefined;
+      if (!at) {
         continue;
       }
-      for (const file of expand(root, p.rel)) {
+      for (const file of expand(at.root, at.rel)) {
         traces.push({
           tool: tool.name,
           toolId: tool.id,

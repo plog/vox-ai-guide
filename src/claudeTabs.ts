@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 
 /**
  * Which conversation is open in front of the user.
@@ -36,8 +37,37 @@ function storageRoot(): string | undefined {
   return fs.existsSync(dir) ? dir : undefined;
 }
 
+/**
+ * This window's own storage folder, from the extension context (`storageUri` sits inside it).
+ * Exact, and right for Insiders and forks too — the folder scan below is only the fallback.
+ */
+let knownStorageDir: string | undefined;
+export function setWorkspaceStorage(extensionStorage: string | undefined): void {
+  knownStorageDir = extensionStorage ? path.dirname(extensionStorage) : undefined;
+}
+
+/** A folder uri or path, as a comparable path: decoded, no trailing slash, case-folded where the disk is. */
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string) => {
+    let out = p;
+    if (/^file:/.test(out)) {
+      try {
+        out = fileURLToPath(out);
+      } catch {
+        return out;
+      }
+    }
+    out = path.resolve(out).replace(/[\\/]+$/, '');
+    return process.platform === 'linux' ? out : out.toLowerCase();
+  };
+  return norm(a) === norm(b);
+}
+
 /** The storage folder VSCode allocated to this workspace, found by its recorded folder uri. */
 function workspaceStorageDir(workspaceRoot: string): string | undefined {
+  if (knownStorageDir && fs.existsSync(path.join(knownStorageDir, 'state.vscdb'))) {
+    return knownStorageDir;
+  }
   const root = storageRoot();
   if (!root) {
     return undefined;
@@ -54,8 +84,8 @@ function workspaceStorageDir(workspaceRoot: string): string | undefined {
     }
     try {
       const meta = JSON.parse(fs.readFileSync(path.join(root, entry.name, 'workspace.json'), 'utf8'));
-      const folder = typeof meta?.folder === 'string' ? decodeURIComponent(meta.folder) : '';
-      if (folder.replace(/^file:\/\//, '') === workspaceRoot) {
+      const folder = typeof meta?.folder === 'string' ? meta.folder : '';
+      if (folder && samePath(folder, workspaceRoot)) {
         return path.join(root, entry.name);
       }
     } catch {

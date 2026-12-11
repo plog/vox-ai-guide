@@ -71,12 +71,36 @@ const PROJECT_NOTES = [
   'This file is version-controlled: it goes out to everyone on the repo',
   'On a client repo, review the wording before committing',
 ];
-const SETTING_NOTES = ['Written to your User Settings', 'Editable at any time in VS Code'];
+const SETTING_NOTES = [
+  'Written to your User Settings — or to the workspace, if the setting is already set there',
+  'Editable at any time in VS Code',
+];
 const LIBRARY_NOTE = 'Pick another entry or edit the text below — what you see is what gets written';
 
 /** The text to write: what the user edited, else the entry they picked, else the first one. */
 function content(slot: Slot, draft?: string, templateId?: string, workspaceRoot?: string): string {
-  return draft ?? templateById(slot, templateId, workspaceRoot)?.body ?? '';
+  return usable(draft) ?? templateById(slot, templateId, workspaceRoot)?.body ?? '';
+}
+
+/** A cleared text box means "nothing chosen", not "write an empty file". Same rule everywhere. */
+function usable(draft?: string): string | undefined {
+  return draft !== undefined && draft.trim() !== '' ? draft : undefined;
+}
+
+/**
+ * Creates a file, never replaces one. `wx` makes the check and the write a single step: a file
+ * that appeared since the preview (another window, a git pull) is left alone and reported.
+ */
+function createFile(file: string, text: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.writeFileSync(file, text, { encoding: 'utf8', flag: 'wx' });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`${path.basename(file)} already exists — left untouched. Refresh to see it.`);
+    }
+    throw e;
+  }
 }
 
 
@@ -92,11 +116,25 @@ function content(slot: Slot, draft?: string, templateId?: string, workspaceRoot?
  */
 function styleTarget(root: string): { file: string; create: boolean } {
   const claude = path.join(root, 'CLAUDE.md');
-  if (exists(claude)) {
+  const agents = path.join(root, 'AGENTS.md');
+  // A CLAUDE.md that only imports AGENTS.md is a bridge: the content lives behind it.
+  if (exists(claude) && !(isBridge(claude) && exists(agents))) {
     return { file: claude, create: false };
   }
-  const agents = path.join(root, 'AGENTS.md');
   return { file: agents, create: !exists(agents) };
+}
+
+function isBridge(file: string): boolean {
+  try {
+    const lines = fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('<!--'));
+    return lines.length > 0 && lines.every((l) => /^@\.?\/?AGENTS\.md$/i.test(l));
+  } catch {
+    return false;
+  }
 }
 
 /** The `## Response style` heading doubles as the applied-marker for the style fix. */
@@ -113,8 +151,8 @@ function hasStyleSection(file: string): boolean {
  * title, so the section slots into the document instead of restarting it.
  */
 function styleBlock(draft?: string, workspaceRoot?: string): string {
-  if (draft) {
-    return draft;
+  if (usable(draft)) {
+    return draft!;
   }
   return content('copilot-instructions', undefined, undefined, workspaceRoot).replace(/^#\s[^\n]*\n+/, '');
 }
@@ -126,10 +164,24 @@ function openTabs(): vscode.Tab[] {
   return vscode.window.tabGroups.all.flatMap((g) => g.tabs);
 }
 
-function updateVsCodeSetting(key: string, value: unknown): Promise<void> {
-  return Promise.resolve(
-    vscode.workspace.getConfiguration().update(key, value, vscode.ConfigurationTarget.Global),
-  );
+/**
+ * Writes where the setting already takes effect. A value set in the workspace overrides User
+ * Settings, so writing to User Settings there would "succeed" and change nothing.
+ * Returns where it went, for the confirmation message.
+ */
+async function updateVsCodeSetting(key: string, value: unknown): Promise<string> {
+  const cfg = vscode.workspace.getConfiguration();
+  const v = cfg.inspect(key);
+  if (v?.workspaceFolderValue !== undefined) {
+    await cfg.update(key, value, vscode.ConfigurationTarget.WorkspaceFolder);
+    return 'folder settings';
+  }
+  if (v?.workspaceValue !== undefined) {
+    await cfg.update(key, value, vscode.ConfigurationTarget.Workspace);
+    return 'workspace settings';
+  }
+  await cfg.update(key, value, vscode.ConfigurationTarget.Global);
+  return 'User Settings';
 }
 
 export const FIXES: Fix[] = [
@@ -149,8 +201,8 @@ export const FIXES: Fix[] = [
       notes: [...SETTING_NOTES, 'No file in your repo is modified'],
     }),
     apply: async () => {
-      await updateVsCodeSetting('chat.useClaudeMdFile', true);
-      return 'chat.useClaudeMdFile = true (User Settings)';
+      const where = await updateVsCodeSetting('chat.useClaudeMdFile', true);
+      return `chat.useClaudeMdFile = true (${where})`;
     },
     inPlace: () =>
       vscode.workspace.getConfiguration().get<boolean>('chat.useClaudeMdFile') === true
@@ -181,7 +233,7 @@ export const FIXES: Fix[] = [
     }),
     apply: async (ctx) => {
       const target = path.join(ctx.workspaceRoot!, 'CLAUDE.md');
-      fs.writeFileSync(target, '@AGENTS.md\n', 'utf8');
+      createFile(target, '@AGENTS.md\n');
       return 'CLAUDE.md created, importing AGENTS.md';
     },
     inPlace: (ctx) =>
@@ -209,9 +261,7 @@ export const FIXES: Fix[] = [
       notes: [...NEW_FILE_NOTES, 'Applies to every project on this machine', LIBRARY_NOTE],
     }),
     apply: async (_ctx, draft) => {
-      const dir = path.join(claudeUserDir(), 'agents');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'Explore.md'), content('agent-explore', draft), 'utf8');
+      createFile(path.join(claudeUserDir(), 'agents', 'Explore.md'), content('agent-explore', draft));
       return '~/.claude/agents/Explore.md created';
     },
     inPlace: () => {
@@ -236,9 +286,7 @@ export const FIXES: Fix[] = [
       notes: [...NEW_FILE_NOTES, 'Applies to every project on this machine', LIBRARY_NOTE],
     }),
     apply: async (_ctx, draft) => {
-      const dir = path.join(claudeUserDir(), 'agents');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'general-purpose.md'), content('agent-general', draft), 'utf8');
+      createFile(path.join(claudeUserDir(), 'agents', 'general-purpose.md'), content('agent-general', draft));
       return '~/.claude/agents/general-purpose.md created';
     },
     inPlace: () => {
@@ -339,9 +387,7 @@ export const FIXES: Fix[] = [
       notes: [...NEW_FILE_NOTES, 'Code and error messages stay complete', LIBRARY_NOTE],
     }),
     apply: async (_ctx, draft) => {
-      const dir = path.join(claudeUserDir(), 'rules');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'concision.md'), content('claude-rule', draft), 'utf8');
+      createFile(path.join(claudeUserDir(), 'rules', 'concision.md'), content('claude-rule', draft));
       return '~/.claude/rules/concision.md created';
     },
     inPlace: () => {
@@ -366,13 +412,14 @@ export const FIXES: Fix[] = [
       notes: [...SETTING_NOTES, 'The agent hands back control, it does not stop working'],
     }),
     apply: async () => {
-      await updateVsCodeSetting('chat.agent.maxRequests', 25);
-      return 'chat.agent.maxRequests = 25 (User Settings)';
+      const where = await updateVsCodeSetting('chat.agent.maxRequests', 25);
+      return `chat.agent.maxRequests = 25 (${where})`;
     },
     inPlace: () => {
       const v = vscode.workspace.getConfiguration().inspect<number>('chat.agent.maxRequests');
-      return v?.globalValue !== undefined && v.globalValue <= 50
-        ? { label: `chat.agent.maxRequests — ${v.globalValue}`, settingKey: 'chat.agent.maxRequests' }
+      const set = v?.workspaceFolderValue ?? v?.workspaceValue ?? v?.globalValue;
+      return set !== undefined && set <= 50
+        ? { label: `chat.agent.maxRequests — ${set}`, settingKey: 'chat.agent.maxRequests' }
         : undefined;
     },
   },
@@ -429,17 +476,30 @@ export const FIXES: Fix[] = [
     apply: async (ctx, draft) => {
       const t = styleTarget(ctx.workspaceRoot!);
       if (t.create) {
-        fs.writeFileSync(t.file, content('copilot-instructions', draft, undefined, ctx.workspaceRoot), 'utf8');
+        createFile(t.file, content('copilot-instructions', draft, undefined, ctx.workspaceRoot));
+        // AGENTS.md is written: from here a failure is a half-done job, reported as such
+        // rather than thrown — throwing would read as "nothing happened".
+        const missed: string[] = [];
         const bridge = path.join(ctx.workspaceRoot!, 'CLAUDE.md');
         if (!exists(bridge)) {
-          fs.writeFileSync(bridge, '@AGENTS.md\n', 'utf8');
+          try {
+            createFile(bridge, '@AGENTS.md\n');
+          } catch (e) {
+            missed.push(`CLAUDE.md bridge not written (${(e as Error).message}) — Claude Code will not read AGENTS.md`);
+          }
         }
         if (vscode.workspace.getConfiguration().get<boolean>('chat.useAgentsMdFile') !== true) {
-          await updateVsCodeSetting('chat.useAgentsMdFile', true);
+          try {
+            await updateVsCodeSetting('chat.useAgentsMdFile', true);
+          } catch (e) {
+            missed.push(`chat.useAgentsMdFile not turned on (${(e as Error).message}) — Copilot will not read AGENTS.md`);
+          }
         }
         const doc = await vscode.workspace.openTextDocument(t.file);
         await vscode.window.showTextDocument(doc, { preview: false });
-        return 'AGENTS.md created, CLAUDE.md bridge in place — fill in your conventions';
+        return missed.length
+          ? `AGENTS.md created, but: ${missed.join('; ')}`
+          : 'AGENTS.md created, CLAUDE.md bridge in place — fill in your conventions';
       }
       fs.appendFileSync(t.file, `\n${styleBlock(draft, ctx.workspaceRoot).trimEnd()}\n`, 'utf8');
       const doc = await vscode.workspace.openTextDocument(t.file);
@@ -485,8 +545,12 @@ export const FIXES: Fix[] = [
     },
     apply: async () => {
       const stale = openTabs().filter((t) => !t.isActive && !t.isDirty && !t.isPinned);
-      await vscode.window.tabGroups.close(stale, false);
-      return `${stale.length} tab(s) closed — modified and pinned ones were kept`;
+      const before = openTabs().length;
+      const all = await vscode.window.tabGroups.close(stale, false);
+      const closed = before - openTabs().length;
+      return all
+        ? `${closed} tab(s) closed — modified and pinned ones were kept`
+        : `${closed} of ${stale.length} tab(s) closed — some refused to close (a save prompt or an extension held them)`;
     },
   },
 ];
@@ -607,13 +671,16 @@ export async function gitignoreSecret(f: Finding, workspaceRoot?: string): Promi
     return 'This file sits outside the open folder: its .gitignore does not apply.';
   }
 
+  // Anchored to the root (`/x/.env`, not every `.env` in the tree) and escaped: a name with
+  // `*`, `[`, `!` or a leading `#` would otherwise be read as a pattern or a comment.
+  const pattern = '/' + rel.replace(/[\\*?[\]!#]/g, (c) => `\\${c}`).replace(/ $/, '\\ ');
   const target = path.join(workspaceRoot, '.gitignore');
   const current = exists(target) ? fs.readFileSync(target, 'utf8') : '';
-  if (current.split('\n').some((l) => l.trim() === rel)) {
+  if (current.split(/\r?\n/).some((l) => l.trim() === rel || l.trim() === pattern || l.trim() === `/${rel}`)) {
     return `${rel} was already in .gitignore.`;
   }
   const sep = current === '' || current.endsWith('\n') ? '' : '\n';
-  fs.writeFileSync(target, `${current}${sep}${rel}\n`, 'utf8');
+  fs.appendFileSync(target, `${sep}${pattern}\n`, 'utf8');
 
   return f.tracked
     ? `${rel} added to .gitignore — BUT it is already tracked by git. The secret is in the history: revoke it.`

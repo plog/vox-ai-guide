@@ -2,7 +2,7 @@
   "name": "vox-ai-guide",
   "displayName": "Vox AI Guide for VSCode",
   "description": "Explains where your Copilot and Claude configuration lives, what it costs in tokens, and which credentials it exposes. Local only, nothing is written without a preview.",
-  "version": "0.5.2",
+  "version": "0.6.2",
   "publisher": "plog",
   "icon": "media/icon.png",
   "engines": {
@@ -102,19 +102,86 @@
         "voxAiGuide.compactOnResume.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "When you reopen a Claude chat past the warning threshold after its prompt cache has expired (one hour), offer to compact it before your next message re-reads the whole history at full price. Runs Claude Code's own CLI on this host; nothing happens without your click."
+          "description": "When you reopen a Claude chat past the warning threshold after its prompt cache has expired (5 minutes or one hour, read from the chat itself), offer to compact it before your next message writes the whole history back into the cache. Runs Claude Code's own CLI on this host; nothing happens without your click."
         },
         "voxAiGuide.library.path": {
           "type": "string",
           "default": "",
           "description": "Folder holding your team's best-practice entries (Markdown files with a `slot:` header). Clone an internal repo there and everyone shares the same conventions. Empty falls back to ~/.claude/vox-library. Read locally, never fetched."
+        },
+        "voxAiGuide.compactOnResume.afterMinutes": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Idle minutes before the compaction offer. 0 follows the chat's own cache lifetime (5 or 60 minutes)."
+        },
+        "voxAiGuide.budget.dailyUsd": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Daily Claude Code spend, in USD at list prices, across every project on this machine. Warns at 80% and 100%, and turns the status bar red past it. 0 turns it off."
+        },
+        "voxAiGuide.budget.hourlyRateUsd": {
+          "type": "number",
+          "default": 25,
+          "minimum": 0,
+          "description": "Runaway alert: warns when Claude Code spend over the last 15 minutes, every project, runs faster than this many USD per hour at list prices — a loop, a swarm of helpers, a huge context re-sent. At most once an hour. 0 turns it off."
+        },
+        "voxAiGuide.alerts.expensiveHelpers": {
+          "type": "boolean",
+          "default": true,
+          "description": "Warn, once per chat, when its helper agents (subagents) run on an Opus or Fable model and have cost over $0.50 in the last 15 minutes."
+        },
+        "voxAiGuide.budget.sessionUsd": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Spend of a single Claude chat since it began, in USD at list prices (helpers included). Warns once at 80% and once at 100%, whether or not the status bar is shown. 0 turns it off."
+        },
+        "voxAiGuide.prices": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "Price overrides, USD per million tokens, keyed by model id prefix. Example: `{ \"claude-opus-5-5\": { \"input\": 4, \"output\": 20, \"cacheRead\": 0.2, \"cacheWrite5m\": 5, \"cacheWrite1h\": 8 } }`. Missing cache rates derive from `input` (×0.1, ×1.25, ×2). Use it for negotiated rates or a model newer than this extension.",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "input",
+              "output"
+            ],
+            "properties": {
+              "input": {
+                "type": "number"
+              },
+              "output": {
+                "type": "number"
+              },
+              "cacheRead": {
+                "type": "number"
+              },
+              "cacheWrite5m": {
+                "type": "number"
+              },
+              "cacheWrite1h": {
+                "type": "number"
+              },
+              "longThreshold": {
+                "type": "number"
+              },
+              "longInput": {
+                "type": "number"
+              },
+              "longOutput": {
+                "type": "number"
+              }
+            }
+          }
         }
       }
     }
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "test": "npm run compile && node test/nondisclosure.js && node test/cleanup.js",
+    "test": "npm run compile && node test/nondisclosure.js && node test/cleanup.js && node test/usage.js && node test/secrets.js",
     "watch": "tsc -watch -p ./",
     "vscode:prepublish": "npm run compile",
     "package": "npx @vscode/vsce package"

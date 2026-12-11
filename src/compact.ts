@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { transcriptCwd } from './usage';
+import { CACHE_TTL_MS, CacheTtl, transcriptCwd } from './usage';
 
 /**
  * Running `/compact` for the user, instead of handing it to them through the clipboard.
@@ -18,8 +18,15 @@ import { transcriptCwd } from './usage';
  * either is missing, we are on the wrong side and the clipboard remains the honest answer.
  */
 
-/** Claude Code caches the prompt for an hour; past that, the next turn re-reads it all at full price. */
-export const CACHE_TTL_MS = 60 * 60_000;
+/**
+ * How long a chat's prompt stays cached: the lifetime its last write used (Claude Code writes
+ * 1-hour entries on subscriptions, 5-minute ones on some API setups). Unknown → 5 minutes,
+ * the API default: offering a compaction a little early costs a click, offering it late
+ * costs a full-price re-read.
+ */
+export function cacheTtlMs(ttl: CacheTtl | undefined): number {
+  return CACHE_TTL_MS[ttl ?? '5m'];
+}
 
 /** The CLI shipped inside the Claude Code extension installed on *this* host, if any. */
 export function claudeBinary(): string | undefined {

@@ -69,7 +69,20 @@ async function main() {
   assert.match(reasons, /no file/, 'a conversation with no file is spared, and says so');
 
   // Reported bytes are the bytes that actually left the disk.
-  assert.strictEqual(result.bytes, 2048, 'freed bytes are measured, not estimated');
+  // The sub-agent folder (1 byte) left too, so it is part of what was freed.
+  assert.strictEqual(result.bytes, 2049, 'freed bytes are measured, sub-agent folder included');
+
+  // A link planted inside the archive that points outside it is never followed.
+  const escapee = path.join(os.tmpdir(), 'vox-escapee.jsonl');
+  fs.writeFileSync(escapee, 'x');
+  const link = path.join(sandbox, 'link.jsonl');
+  fs.rmSync(link, { force: true });
+  fs.symlinkSync(escapee, link);
+  const viaLink = await deleteArchives([conv(link)], { remove });
+  assert.strictEqual(viaLink.deleted, 0, 'a symlink out of the archive is refused');
+  assert.ok(fs.existsSync(escapee), 'its target is untouched');
+  fs.rmSync(link, { force: true });
+  fs.rmSync(escapee, { force: true });
 
   // A removal that silently does nothing must be reported as a failure, never as a success.
   const stubborn = write('stubborn.jsonl', 16);

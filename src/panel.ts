@@ -1,5 +1,7 @@
+import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   applicableFixes,
@@ -15,7 +17,9 @@ import {
 import { detectStack, Slot, templateById, templatesFor } from './library';
 import { InstructionFile, scan, ScanResult } from './scan';
 import { Finding, scanSecrets } from './secrets';
-import { currentUsage, isExpensiveModel, SessionUsage, spendBreakdown } from './usage';
+import { currentUsage, invalidateSpendCache, isExpensiveModel, SessionUsage, spendBreakdownCached } from './usage';
+import { claudeUserDir } from './paths';
+import { usd } from './pricing';
 
 /**
  * The panel is where things happen. The sidebar answers "is anything wrong?" in a word and
@@ -73,14 +77,31 @@ export function showDoctor(target: PanelFocus = { mode: 'map' }): void {
 /** Library entry picked on the review screen, per slot. Reset once the fix is applied. */
 let chosenTemplate: Partial<Record<Slot, string>> = {};
 
+/** The text being reviewed, as last edited, per fix: a refresh or a tab switch must not lose it. */
+let keptDraft: Record<string, string> = {};
+
+/** One write at a time: a double click must not apply the same fix twice. */
+let busy = false;
+
+/** Re-scans and redraws the panel if it is open (file saved, fix applied elsewhere, command). */
+export function refreshPanel(): void {
+  invalidateSpendCache();
+  render();
+}
+
 async function onMessage(msg: {
   command?: string;
   id?: string;
   idx?: number;
   draft?: string;
   path?: string;
+  dirty?: boolean;
 }): Promise<void> {
   const ctx = context();
+  // Whatever message arrives during a review, it carries the text on screen: keep it.
+  if (focus.mode === 'review' && typeof msg?.draft === 'string' && msg.command !== 'apply') {
+    keptDraft[focus.fixId] = msg.draft;
+  }
   try {
     switch (msg?.command) {
       case 'review':
@@ -88,13 +109,17 @@ async function onMessage(msg: {
         focus = { mode: 'review', fixId: msg.id ?? '' };
         break;
       case 'cancel':
+        if (focus.mode === 'review') {
+          delete keptDraft[focus.fixId];
+        }
         focus = { mode: 'map', tab: 'fixes' };
         break;
       case 'tab':
         focus = { mode: 'map', tab: (msg.id as Tab) ?? 'secrets' };
         break;
       case 'refresh':
-        // Nothing to change: render() below re-runs every scan and measurement.
+        // render() below re-runs every scan; the spend figures are memoized, so drop them.
+        invalidateSpendCache();
         break;
       case 'template': {
         // Only meaningful while a review is open: it swaps the text being reviewed.
@@ -102,19 +127,43 @@ async function onMessage(msg: {
           const wanted = focus.fixId;
           const fix = FIXES.find((f) => f.id === wanted);
           if (fix?.slot) {
+            if (msg.dirty) {
+              const ok = await vscode.window.showWarningMessage(
+                'Replace your edits with this library entry?',
+                { modal: true },
+                'Replace',
+              );
+              if (ok !== 'Replace') {
+                break; // re-render puts the select back on the entry the draft came from
+              }
+            }
             chosenTemplate[fix.slot] = msg.id;
+            delete keptDraft[wanted];
           }
         }
         break;
       }
+      case 'draft':
+        return; // kept above; nothing on screen changes
       case 'apply': {
         const fix = FIXES.find((f) => f.id === msg.id);
-        if (!fix) {
+        // Only the fix under review, and only once: a stale button or a double click is ignored.
+        if (!fix || busy || focus.mode !== 'review' || focus.fixId !== fix.id) {
           return;
         }
-        // What was on screen is what gets written — edits included.
-        vscode.window.showInformationMessage(`Vox AI: ${await fix.apply(ctx, msg.draft)}`);
+        if (typeof msg.draft === 'string') {
+          keptDraft[fix.id] = msg.draft; // a failed write must not lose the edits
+        }
+        busy = true;
+        try {
+          // What was on screen is what gets written — edits included.
+          vscode.window.showInformationMessage(`Vox AI: ${await fix.apply(ctx, msg.draft)}`);
+        } finally {
+          busy = false;
+        }
         chosenTemplate = {};
+        delete keptDraft[fix.id];
+        invalidateSpendCache();
         focus = { mode: 'map', tab: 'fixes' };
         break;
       }
@@ -176,9 +225,11 @@ async function onMessage(msg: {
         return;
       }
       case 'open': {
-        // Only paths the diet table itself rendered — still, never trust the webview blindly.
-        if (msg.path && fs.existsSync(msg.path)) {
-          const doc = await vscode.workspace.openTextDocument(msg.path);
+        // Only paths the diet table itself rendered — still, never trust the webview blindly:
+        // a regular file, inside the project or the Claude user folder, nothing else.
+        const target = msg.path ? openable(msg.path, ctx.workspaceRoot) : undefined;
+        if (target) {
+          const doc = await vscode.workspace.openTextDocument(target);
           await vscode.window.showTextDocument(doc, { preview: false });
         }
         return;
@@ -203,10 +254,45 @@ function context(): FixContext {
   return { workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath };
 }
 
+/** The real path of a file the webview asked to open, if it is one we would have listed. */
+function openable(p: string, root: string | undefined): string | undefined {
+  try {
+    const real = fs.realpathSync(path.resolve(p));
+    if (!fs.statSync(real).isFile()) {
+      return undefined;
+    }
+    const roots = [root, claudeUserDir(), path.join(os.homedir(), '.github'), path.join(os.homedir(), '.continue')]
+      .filter((r): r is string => !!r)
+      .map((r) => {
+        try {
+          return fs.realpathSync(r);
+        } catch {
+          return path.resolve(r);
+        }
+      });
+    return roots.some((r) => real === r || real.startsWith(r + path.sep)) ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function render(): void {
   if (!panel) {
     return;
   }
+  try {
+    renderInto(panel);
+  } catch (e) {
+    // A scan that throws must not leave a blank or stale panel: say so, offer a retry.
+    const why = e instanceof Error ? e.message : String(e);
+    panel.webview.html = shell(
+      `<main><h1>Something went wrong</h1><p class="lede">${esc(why)}</p>` +
+        `<button data-refresh>Try again</button></main>`,
+    );
+  }
+}
+
+function renderInto(panel: vscode.WebviewPanel): void {
   const ctx = context();
 
   if (focus.mode === 'review') {
@@ -242,7 +328,12 @@ function logos(): { light: string; dark: string } | undefined {
 }
 
 function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 /**
@@ -384,6 +475,7 @@ function secretRows(findings: Finding[]): string {
         <td class="scope"><span class="badge">${esc(EXPOSURE_LABEL[f.exposure])}</span></td>
         <td class="state">
           <button data-reveal="${i}">Open</button>
+          ${f.kind === 'credential' ? `<button data-revoke="${i}" class="ghost">Revoke</button>` : ''}
           ${f.ignored ? '' : `<button data-gitignore="${i}" class="ghost">Ignore</button>`}
         </td>
       </tr>`;
@@ -456,7 +548,7 @@ function reviewScreen(fix: Fix, ctx: FixContext, _logo?: { light: string; dark: 
   const body = fix.slot
     ? `<div class="was">Today: ${esc(p.before)}</div>
        ${picker(fix.slot, ctx.workspaceRoot)}
-       <textarea id="draft" spellcheck="false">${esc(p.after)}</textarea>`
+       <textarea id="draft" spellcheck="false" data-original="${esc(p.after)}">${esc(keptDraft[fix.id] ?? p.after)}</textarea>`
     : `<div class="swap">
          <span class="was">${esc(p.before)}</span>
          <span class="arrow">→</span>
@@ -766,7 +858,7 @@ function reportSection(
   const warnTokens =
     vscode.workspace.getConfiguration('voxAiGuide').get<number>('statusBar.warnAtTokens') ?? 150_000;
   const spend = result.workspaceRoot
-    ? spendBreakdown(result.workspaceRoot, { longChatThreshold: warnTokens })
+    ? spendBreakdownCached(result.workspaceRoot, { longChatThreshold: warnTokens })
     : undefined;
 
   sec(`Conversations — this project, last ${spend?.days ?? 7} days (Claude)`);
@@ -775,9 +867,12 @@ function reportSection(
   } else {
     for (const c of spend.chats.slice(0, 6)) {
       const current = usage && c.file === usage.sessionFile;
-      const share = spend.chats.length > 1 ? `${c.percent}% — ` : '';
+      const share = spend.chats.length > 1 ? `${usd(c.cost)} (${c.percent}%) — ` : `${usd(c.cost)} — `;
+      const helpers = c.helpers.length
+        ? ` — helpers: ${c.helpers.map((h) => `${h.runs}× ${esc(h.model)} ${usd(h.usd)}`).join(', ')}`
+        : '';
       const line =
-        `${share}"${esc(c.label.slice(0, 50))}" — peak ${Math.round(c.peakContext / 1000)}k` +
+        `${share}"${esc(c.label.slice(0, 50))}" — peak ${Math.round(c.peakContext / 1000)}k${helpers}` +
         (current
           ? ` ← active now, context ${Math.round(usage.contextTokens / 1000)}k on ${esc(usage.model ?? '?')}`
           : '');
@@ -796,14 +891,15 @@ function reportSection(
   if (!spend) {
     off('no Claude transcript for this project');
   } else {
-    for (const s of [...spend.slices].sort((a, b) => b.tokens - a.tokens)) {
-      if (!s.tokens) {
+    ok(`${usd(spend.usd)} at list price over ${spend.days} days`);
+    for (const s of [...spend.slices].sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0))) {
+      if (!s.usd) {
         continue;
       }
       const hot =
         (s.label === 'Long chats' && s.percent >= 50) ||
         (s.label === 'Helper agents' && s.percent >= 30 && spend.helperModels.some(isExpensiveModel));
-      const line = `${esc(s.label)}: ${s.percent}% of the week's spend`;
+      const line = `${esc(s.label)}: ${usd(s.usd ?? 0)} — ${s.percent}% of the period's spend`;
       if (hot) {
         bad(line);
       } else {
@@ -813,11 +909,24 @@ function reportSection(
     // Raw volume and billed cost are different animals: a long chat is mostly the same
     // conversation re-read from cache each turn, at a tenth of the full rate. Showing the
     // raw figure next to a cost share made 245M read as 245M full-price tokens.
+    const c = spend.cache;
+    const inputSide = c.readUsd + c.writeUsd + c.freshInputUsd;
+    const rewrite = inputSide ? Math.round((c.writeUsd / inputSide) * 100) : 0;
+    const cacheLine =
+      `input side: ${usd(c.readUsd)} re-reading a warm cache, ${usd(c.writeUsd)} writing it ` +
+      `(${rewrite}%), ${usd(c.freshInputUsd)} uncached; output ${usd(c.outputUsd)}`;
+    if (rewrite >= 60 && c.writeUsd >= 1) {
+      bad(`${cacheLine} — most of it is rebuilding the cache after pauses or /clear: resume within the cache lifetime, or /compact before a break`);
+    } else {
+      ok(cacheLine);
+    }
     off(
-      `behind those shares: ${Math.round(spend.rawTokens / 1_000_000)}M raw tokens moved, ` +
-        `worth ≈ ${Math.round(spend.total / 1_000_000)}M full-price input tokens — most of the ` +
-        'volume is the conversation re-read from cache each turn, billed at a tenth of the rate',
+      `${Math.round(spend.rawTokens / 1_000_000)}M raw tokens moved — most of the volume is ` +
+        'the conversation re-read from cache each turn, billed at a tenth of the rate',
     );
+    if (spend.guessedModels.length) {
+      off(`priced from their family (not in the price list): ${esc(spend.guessedModels.join(', '))} — set voxAiGuide.prices to correct`);
+    }
     if (spend.partial) {
       off('measurement cut short by the time budget — figures are a floor');
     }
@@ -1151,7 +1260,7 @@ function brand(logo: { light: string; dark: string } | undefined, title: string)
 }
 
 function nonce(): string {
-  return Array.from({ length: 16 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
+  return randomBytes(18).toString('base64url');
 }
 
 /** One page chrome for both screens: the map and the review. */
@@ -1392,17 +1501,35 @@ ${body}
   send('button[data-review]', (b) => ({ command: 'review', id: b.dataset.review }));
   const draftEl = () => document.getElementById('draft');
   const tplEl = () => document.getElementById('tpl');
-  send('button[data-apply]', (b) => ({
-    command: 'apply',
-    id: b.dataset.apply,
-    draft: draftEl() ? draftEl().value : undefined,
-  }));
+  document.querySelectorAll('button[data-apply]').forEach((b) =>
+    b.addEventListener('click', () => {
+      if (b.disabled) {
+        return;
+      }
+      b.disabled = true;
+      vscodeApi.postMessage({ command: 'apply', id: b.dataset.apply, draft: draftEl() ? draftEl().value : undefined });
+    }));
+  // The draft lives in the extension too, so a re-render from a background refresh keeps it.
+  if (draftEl()) {
+    let t;
+    draftEl().addEventListener('input', () => {
+      clearTimeout(t);
+      t = setTimeout(() => vscodeApi.postMessage({ command: 'draft', draft: draftEl().value }), 300);
+    });
+  }
   // Switching entry reloads the text, unless it has already been edited by hand.
   if (tplEl()) {
     tplEl().addEventListener('change', () =>
-      vscodeApi.postMessage({ command: 'template', id: tplEl().value }));
+      vscodeApi.postMessage({
+        command: 'template',
+        id: tplEl().value,
+        draft: draftEl() ? draftEl().value : undefined,
+        dirty: draftEl() ? draftEl().value !== draftEl().dataset.original : false,
+      }));
   }
   send('button[data-cancel]', () => ({ command: 'cancel' }));
+  // Any other message sent during a review carries the draft, so a refresh keeps the edits.
+  const withDraft = (m) => (draftEl() ? { ...m, draft: draftEl().value } : m);
   send('button[data-reveal]', (b) => ({ command: 'reveal', idx: Number(b.dataset.reveal) }));
   send('button[data-revoke]', (b) => ({ command: 'revoke', idx: Number(b.dataset.revoke) }));
   send('button[data-gitignore]', (b) => ({ command: 'gitignore', idx: Number(b.dataset.gitignore) }));
@@ -1410,7 +1537,7 @@ ${body}
   send('button[data-setting]', (b) => ({ command: 'setting', id: b.dataset.setting }));
   send('button[data-open]', (b) => ({ command: 'open', path: b.dataset.open }));
   send('button[data-trim-prompt]', () => ({ command: 'trimPrompt' }));
-  send('button[data-refresh]', () => ({ command: 'refresh' }));
+  send('button[data-refresh]', () => withDraft({ command: 'refresh' }));
 </script>
 </body></html>`;
 }

@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { claudeUserDir, codexUserDir, exists, projectTranscriptDir, vscodeUserDirs } from './paths';
 import { looksLikeSecret } from './secrets';
+import { promptTokens, turnTokens, turnUsdParts, TurnTokens, priceOf } from './pricing';
 
 export interface SessionUsage {
   /** Approximate context size at the latest exchange. */
@@ -12,6 +13,10 @@ export interface SessionUsage {
   /** Claude Code's name for the chat — what makes the figure attributable. */
   label?: string;
   lastActivity: Date;
+  /** Last real assistant reply: the prompt cache expires counting from here, not from mtime. */
+  lastReplyAt?: Date;
+  /** Cache lifetime this chat uses, when its transcript says so. */
+  cacheTtl?: CacheTtl;
   /** Number of subagents spawned in this session. */
   subagents: number;
 }
@@ -48,31 +53,65 @@ function readTail(file: string, bytes: number): string {
   }
 }
 
-/** Last recorded context size and model of one transcript, from its tail. */
-function tailContext(file: string): { contextTokens: number; model?: string } {
+/** A cache lifetime as Claude Code chose it for this chat, read from its last cache write. */
+export type CacheTtl = '5m' | '1h';
+
+export const CACHE_TTL_MS: Record<CacheTtl, number> = { '5m': 5 * 60_000, '1h': 60 * 60_000 };
+
+interface TailInfo {
+  contextTokens: number;
+  model?: string;
+  /** When the last real assistant reply was written: the cache clock starts there. */
+  at?: Date;
+  /** Lifetime of the chat's cache, when a recent write says which. */
+  ttl?: CacheTtl;
+}
+
+/**
+ * Last recorded context size and model of one transcript, from its tail. Skips what is not a
+ * real turn of this chat: `<synthetic>` placeholders and zero counters (an interrupted or
+ * local reply) and sidechain records (a helper agent's context, not this chat's).
+ */
+function tailContext(file: string): TailInfo {
   const lines = readTail(file, TAIL_BYTES).split('\n');
+  const out: TailInfo = { contextTokens: 0 };
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (!line.startsWith('{')) {
       continue;
     }
+    let rec: any;
     try {
-      const rec = JSON.parse(line);
-      const usage = rec?.message?.usage;
-      if (usage) {
-        return {
-          contextTokens:
-            (usage.input_tokens ?? 0) +
-            (usage.cache_read_input_tokens ?? 0) +
-            (usage.cache_creation_input_tokens ?? 0),
-          model: rec?.message?.model,
-        };
-      }
+      rec = JSON.parse(line);
     } catch {
       // Line truncated by the partial read: keep walking backwards.
+      continue;
+    }
+    const usage = rec?.message?.usage;
+    if (!usage || rec.isSidechain || rec?.message?.model === '<synthetic>') {
+      continue;
+    }
+    const t = turnTokens(usage);
+    const ctx = promptTokens(t);
+    if (!out.contextTokens) {
+      if (ctx === 0) {
+        continue;
+      }
+      out.contextTokens = ctx;
+      out.model = rec.message.model;
+      const ts = Date.parse(rec.timestamp);
+      out.at = isNaN(ts) ? undefined : new Date(ts);
+    }
+    if (t.cacheWrite1h > 0) {
+      out.ttl = '1h';
+    } else if (t.cacheWrite5m > 0 && usage.cache_creation) {
+      out.ttl = '5m';
+    }
+    if (out.ttl) {
+      break;
     }
   }
-  return { contextTokens: 0 };
+  return out;
 }
 
 /** The project's transcripts, newest first. */
@@ -105,6 +144,10 @@ export interface SessionBrief {
   contextTokens: number;
   model?: string;
   lastActivity: Date;
+  /** When the model last answered — the cache clock starts there, not at the file's mtime. */
+  lastReplyAt?: Date;
+  /** The cache lifetime the chat's last write used. */
+  cacheTtl?: CacheTtl;
 }
 
 /**
@@ -135,7 +178,7 @@ function sessionsInDir(dir: string, limit: number): SessionBrief[] {
 
 /** One transcript read as a conversation summary: its tail for the counters, its head for the name. */
 function sessionBrief(file: string, mtime: number): SessionBrief {
-  const { contextTokens, model } = tailContext(file);
+  const { contextTokens, model, at, ttl } = tailContext(file);
   let bytes: number | undefined;
   try {
     bytes = fs.statSync(file).size;
@@ -149,6 +192,8 @@ function sessionBrief(file: string, mtime: number): SessionBrief {
     contextTokens,
     model,
     lastActivity: new Date(mtime),
+    lastReplyAt: at,
+    cacheTtl: ttl,
     bytes,
     ...locate(transcriptCwd(file)),
   };
@@ -205,11 +250,13 @@ export function currentUsage(workspaceRoot: string): SessionUsage | undefined {
     return undefined;
   }
 
-  const { contextTokens, model } = tailContext(newest.file);
+  const tail = tailContext(newest.file);
 
   return {
-    contextTokens,
-    model,
+    contextTokens: tail.contextTokens,
+    model: tail.model,
+    lastReplyAt: tail.at,
+    cacheTtl: tail.ttl,
     sessionFile: newest.file,
     label: chatLabel(newest.file),
     lastActivity: new Date(newest.mtime),
@@ -238,21 +285,41 @@ export function subagentCount(sessionFile: string): number {
 export interface SpendSlice {
   /** Plain-word label shown to the user — no jargon on this screen. */
   label: string;
+  /** Input-token equivalents: the unit that stays comparable with tools that record no model. */
   tokens: number;
+  /** Dollars at list price, when the slice comes from a transcript that names its model. */
+  usd?: number;
   /** 0-100, rounded, forced to at least 1 when the slice is non-empty. */
   percent: number;
+}
+
+/** Where the input-side money went: re-reading a warm cache is cheap, rewriting a cold one is not. */
+export interface CacheSplit {
+  readUsd: number;
+  writeUsd: number;
+  freshInputUsd: number;
+  outputUsd: number;
+}
+
+export interface DaySpend {
+  /** Local calendar day, YYYY-MM-DD. */
+  day: string;
+  usd: number;
 }
 
 export interface SpendBreakdown {
   /** Helper agents, long chats, normal work — in that order, largest concern first. */
   slices: SpendSlice[];
+  /** Input-token equivalents, for comparison with other tools. */
   total: number;
-  /** Number of helper agents spawned over the period. */
+  /** Dollars at list price over the period. */
+  usd: number;
+  /** Number of helper agents that worked over the period. */
   helperRuns: number;
   /** Distinct models the helpers ran on. An expensive one here is the usual culprit. */
   helperModels: string[];
   sessions: number;
-  /** True when the budget ran out before every transcript was read. */
+  /** True when the time budget ran out before every transcript was read. */
   partial: boolean;
   /** Context size past which a turn is counted as a "long chat". */
   longChatThreshold: number;
@@ -262,6 +329,20 @@ export interface SpendBreakdown {
   rawTokens: number;
   /** Per-conversation breakdown, dearest first. "65% long chats" means nothing without it. */
   chats: ChatCost[];
+  /** Money per local day, oldest first, every day of the period present. */
+  byDay: DaySpend[];
+  cache: CacheSplit;
+  /** Models priced from their family because the list does not know them. */
+  guessedModels: string[];
+  /** Number of projects read (1 unless the whole machine was asked for). */
+  projects: number;
+}
+
+/** One helper model inside one chat. */
+export interface HelperCost {
+  model: string;
+  runs: number;
+  usd: number;
 }
 
 /**
@@ -272,8 +353,10 @@ export interface ChatCost {
   file: string;
   /** Claude Code's own name for the chat, else its opening words, else the date. */
   label: string;
+  /** Folder the chat ran in, for the all-projects view. */
+  project?: string;
   lastActive: Date;
-  /** Weighted cost, same unit as the slices. */
+  /** Dollars at list price, helpers included. */
   cost: number;
   /** 0-100 of the period's total. */
   percent: number;
@@ -282,6 +365,8 @@ export interface ChatCost {
   /** Largest context this chat ever carried. */
   peakContext: number;
   helperRuns: number;
+  /** Helpers by model, dearest first. */
+  helpers: HelperCost[];
 }
 
 /** Models whose per-token rate makes them a poor default for mechanical lookups. */
@@ -291,61 +376,34 @@ export function isExpensiveModel(model: string | undefined): boolean {
   return !!model && EXPENSIVE.test(model);
 }
 
-interface Totals {
-  helpers: number;
-  longChats: number;
-  normal: number;
-}
-
-/** Billed tokens of one assistant record: everything the provider charges for. */
 /**
- * Not all tokens cost the same, and adding them up as one number misleads.
- * A token read from cache bills at about a tenth of a fresh input token; writing the cache
- * costs a little more than input; output is roughly five times input — a ratio that holds
- * across Haiku, Sonnet and Opus, so a single set of weights works without knowing the model.
- *
- * These are relative weights, not prices: the result is "input-token equivalents", which is
- * what makes the three shares reflect the bill rather than the volume. Long chats are mostly
- * cache reads, so counting them raw overstated them by a wide margin.
+ * Not all tokens cost the same, and adding them up as one number misleads. These relative
+ * weights ("input-token equivalents") only serve the cross-tool comparison, where other tools
+ * record no model; Claude's own figures are priced per model in pricing.ts.
  */
 const COST_WEIGHTS = {
   input: 1,
   cacheRead: 0.1,
-  cacheWrite: 1.25,
+  cacheWrite5m: 1.25,
+  cacheWrite1h: 2,
   output: 5,
 } as const;
 
-/** Relative cost of a turn, in input-token equivalents. Use this for the shares. */
-function weightedCost(usage: Record<string, number>): number {
+/** Relative cost of a turn, in input-token equivalents. */
+function weightedCost(t: TurnTokens): number {
   return (
-    (usage.input_tokens ?? 0) * COST_WEIGHTS.input +
-    (usage.cache_read_input_tokens ?? 0) * COST_WEIGHTS.cacheRead +
-    (usage.cache_creation_input_tokens ?? 0) * COST_WEIGHTS.cacheWrite +
-    (usage.output_tokens ?? 0) * COST_WEIGHTS.output
+    t.input * COST_WEIGHTS.input +
+    t.cacheRead * COST_WEIGHTS.cacheRead +
+    t.cacheWrite5m * COST_WEIGHTS.cacheWrite5m +
+    t.cacheWrite1h * COST_WEIGHTS.cacheWrite1h +
+    t.output * COST_WEIGHTS.output
   );
 }
 
 /** Raw token count, all kinds added up. Use this for volume, never for shares. */
-function billed(usage: Record<string, number>): number {
-  return (
-    (usage.input_tokens ?? 0) +
-    (usage.cache_read_input_tokens ?? 0) +
-    (usage.cache_creation_input_tokens ?? 0) +
-    (usage.output_tokens ?? 0)
-  );
+function billed(t: TurnTokens): number {
+  return promptTokens(t) + t.output;
 }
-
-/** Input side only — what "the whole conversation so far" costs on this turn. */
-function contextOf(usage: Record<string, number>): number {
-  return (
-    (usage.input_tokens ?? 0) +
-    (usage.cache_read_input_tokens ?? 0) +
-    (usage.cache_creation_input_tokens ?? 0)
-  );
-}
-
-/** Transcripts can reach several MB; past this we skip rather than block the UI. */
-const MAX_FILE_BYTES = 12 * 1024 * 1024;
 
 /**
  * A name for a conversation. Claude Code writes a `slug` for most chats; when it has not,
@@ -393,49 +451,174 @@ function chatLabel(file: string): string | undefined {
   return looksLikeSecret(firstUser) ? '(hidden — this chat opens with a credential)' : firstUser;
 }
 
-function walkTranscript(
-  file: string,
-  onRecord: (usage: Record<string, number>, model: string | undefined) => void,
-): void {
-  if (fs.statSync(file).size > MAX_FILE_BYTES) {
-    return;
-  }
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-    if (!line.startsWith('{')) {
-      continue;
-    }
-    try {
-      const rec = JSON.parse(line);
-      const usage = rec?.message?.usage;
-      if (usage) {
-        onRecord(usage, rec?.message?.model);
+/**
+ * Calls `onLine` for each line of a file, reading it in chunks so a 40 MB transcript neither
+ * blocks on one giant string nor gets skipped. Returns false when it stopped at the deadline.
+ */
+function forEachLine(file: string, onLine: (line: string) => void, deadline = Infinity): boolean {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let rest = '';
+    let pos = 0;
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, pos);
+      if (n <= 0) {
+        break;
       }
-    } catch {
-      // A record we cannot parse is a record we do not count.
+      pos += n;
+      const chunk = rest + buf.toString('utf8', 0, n);
+      const lines = chunk.split('\n');
+      rest = lines.pop() ?? '';
+      for (const l of lines) {
+        onLine(l);
+      }
+      if (Date.now() > deadline) {
+        return false;
+      }
     }
+    if (rest) {
+      onLine(rest);
+    }
+    return true;
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
+/** One API response, counted once. */
+export interface Turn {
+  id: string;
+  tokens: TurnTokens;
+  model?: string;
+  /** ms since epoch, NaN when the record carries no timestamp. */
+  at: number;
+  sidechain: boolean;
+}
+
 /**
- * Reads the project's transcripts and splits the period's billed tokens three ways.
- * Claude Code exposes no usage API, so this is the only honest source available —
- * and it is local: nothing here leaves the machine.
+ * Every API response of one transcript, each counted once. Claude Code writes one record per
+ * content block of a reply, each repeating the same `message.id` and usage — summing them
+ * counted the same response two to three times. The last record of an id carries the final
+ * output count, so it wins. `<synthetic>` records are local placeholders, never billed.
+ */
+export function readTurns(file: string, deadline = Infinity): { turns: Turn[]; complete: boolean } {
+  const byId = new Map<string, Turn>();
+  let anon = 0;
+  const complete = forEachLine(
+    file,
+    (line) => {
+      if (!line.startsWith('{') || !line.includes('"usage"')) {
+        return;
+      }
+      let rec: any;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        // A record we cannot parse is a record we do not count.
+        return;
+      }
+      const msg = rec?.message;
+      if (!msg?.usage || msg.model === '<synthetic>') {
+        return;
+      }
+      const id = typeof msg.id === 'string' && msg.id ? msg.id : `#${anon++}`;
+      byId.delete(id); // re-insert so order follows the last record
+      byId.set(id, {
+        id,
+        tokens: turnTokens(msg.usage),
+        model: msg.model,
+        at: Date.parse(rec.timestamp),
+        sidechain: rec.isSidechain === true,
+      });
+    },
+    deadline,
+  );
+  return { turns: [...byId.values()], complete };
+}
+
+/** Every helper transcript under a session, at any depth. */
+function helperFiles(sessionDir: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4) {
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(p, depth + 1);
+      } else if (e.isFile() && e.name.endsWith('.jsonl')) {
+        out.push(p);
+      }
+    }
+  };
+  walk(path.join(sessionDir, 'subagents'), 0);
+  return out;
+}
+
+/** YYYY-MM-DD in local time: "today" is the user's day, not UTC's. */
+export function localDay(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** Midnight this morning, local time. */
+export function startOfToday(): number {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** All Claude transcript folders on the machine. */
+export function allClaudeTranscriptDirs(): string[] {
+  return claudeTranscriptDirs(undefined, true);
+}
+
+/**
+ * Reads the project's transcripts — or every project's — and splits the period's money three
+ * ways. Claude Code exposes no usage API, so this is the only honest source available — and
+ * it is local: nothing here leaves the machine. Records are filtered by their own timestamp,
+ * not the file's date, so a chat started last month and resumed today counts only today's turns.
  */
 export function spendBreakdown(
-  workspaceRoot: string,
-  opts: { days?: number; longChatThreshold?: number; budgetMs?: number } = {},
+  workspaceRoot: string | undefined,
+  opts: {
+    days?: number;
+    /** Start of the period, ms. Overrides `days` (e.g. midnight for "today"). */
+    since?: number;
+    longChatThreshold?: number;
+    budgetMs?: number;
+    everywhere?: boolean;
+  } = {},
 ): SpendBreakdown | undefined {
-  const dir = projectTranscriptDir(workspaceRoot);
-  if (!dir) {
+  const dirs = opts.everywhere
+    ? allClaudeTranscriptDirs()
+    : workspaceRoot
+      ? [projectTranscriptDir(workspaceRoot)].filter((d): d is string => !!d)
+      : [];
+  if (!dirs.length) {
     return undefined;
   }
 
   const days = opts.days ?? 7;
   const longChatThreshold = opts.longChatThreshold ?? 150_000;
   const deadline = Date.now() + (opts.budgetMs ?? 4000);
-  const since = Date.now() - days * 86_400_000;
+  const since = opts.since ?? Date.now() - days * 86_400_000;
 
-  const totals: Totals = { helpers: 0, longChats: 0, normal: 0 };
+  const weighted = { helpers: 0, longChats: 0, normal: 0 };
+  const money = { helpers: 0, longChats: 0, normal: 0 };
+  const cache: CacheSplit = { readUsd: 0, writeUsd: 0, freshInputUsd: 0, outputUsd: 0 };
+  const perDay = new Map<string, number>();
+  const guessed = new Set<string>();
+  const seen = new Set<string>();
   let rawTokens = 0;
   const chats: ChatCost[] = [];
   const helperModels = new Set<string>();
@@ -443,119 +626,210 @@ export function spendBreakdown(
   let sessions = 0;
   let partial = false;
 
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return undefined;
-  }
-
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) {
-      continue;
+  // Splits one turn's dollars into the cache view without a second price lookup per field.
+  const account = (t: TurnTokens, model: string | undefined, at: number): number => {
+    const parts = turnUsdParts(t, model);
+    const total = parts.total;
+    cache.readUsd += parts.read;
+    cache.writeUsd += parts.write;
+    cache.outputUsd += parts.output;
+    cache.freshInputUsd += parts.input;
+    if (priceOf(model).guessed && model) {
+      guessed.add(model);
     }
-    const file = path.join(dir, entry.name);
-    let mtime: number;
+    const day = localDay(isNaN(at) ? Date.now() : at);
+    perDay.set(day, (perDay.get(day) ?? 0) + total);
+    rawTokens += billed(t);
+    return total;
+  };
+
+  // A turn counts once, in the period, wherever it was copied (a forked chat repeats its history).
+  const fresh = (turn: Turn, fileMtime: number): boolean => {
+    const at = isNaN(turn.at) ? fileMtime : turn.at;
+    if (at < since || seen.has(turn.id)) {
+      return false;
+    }
+    if (!turn.id.startsWith('#')) {
+      seen.add(turn.id);
+    }
+    return true;
+  };
+
+  // Newest first, across every project: when the read budget runs out, what is left unread is
+  // the oldest activity — the figure that drives today's budget is read before anything else.
+  const candidates: { dir: string; file: string; helpers: string[]; mtime: number }[] = [];
+  for (const dir of dirs) {
+    let entries: fs.Dirent[];
     try {
-      mtime = fs.statSync(file).mtimeMs;
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    if (mtime < since) {
-      continue;
-    }
-    if (Date.now() > deadline) {
-      partial = true;
-      break;
-    }
-
-    sessions++;
-    // Per-chat as well as per-category: the shares say there is a problem, these say where.
-    const chat: ChatCost = {
-      file,
-      label: chatLabel(file) ?? new Date(mtime).toLocaleDateString('en-GB'),
-      lastActive: new Date(mtime),
-      cost: 0,
-      percent: 0,
-      longChatCost: 0,
-      peakContext: 0,
-      helperRuns: 0,
-    };
-    try {
-      walkTranscript(file, (usage) => {
-        rawTokens += billed(usage);
-        const cost = weightedCost(usage);
-        const ctx = contextOf(usage);
-        chat.cost += cost;
-        chat.peakContext = Math.max(chat.peakContext, ctx);
-        if (ctx >= longChatThreshold) {
-          totals.longChats += cost;
-          chat.longChatCost += cost;
-        } else {
-          totals.normal += cost;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) {
+        continue;
+      }
+      const file = path.join(dir, entry.name);
+      const helpers = helperFiles(path.join(dir, path.basename(entry.name, '.jsonl')));
+      let mtime: number;
+      try {
+        mtime = fs.statSync(file).mtimeMs;
+        for (const h of helpers) {
+          mtime = Math.max(mtime, fs.statSync(h).mtimeMs);
         }
-      });
-    } catch {
-      sessions--;
-      continue;
+      } catch {
+        continue;
+      }
+      if (mtime >= since) {
+        candidates.push({ dir, file, helpers, mtime });
+      }
     }
-    chats.push(chat);
+  }
+  candidates.sort((a, b) => b.mtime - a.mtime);
+  const projectDirs = new Set<string>();
 
-    // Helper agents keep their own transcripts, one directory per parent session.
-    // That separation is what makes the split measurable rather than guessed.
-    const helperDir = path.join(dir, path.basename(entry.name, '.jsonl'), 'subagents');
-    let helpers: string[];
-    try {
-      helpers = fs.readdirSync(helperDir).filter((n) => n.endsWith('.jsonl'));
-    } catch {
-      continue;
-    }
-    for (const name of helpers) {
-      helperRuns++;
-      chat.helperRuns++;
+  for (const { dir, file, helpers, mtime } of candidates) {
+    {
       if (Date.now() > deadline) {
         partial = true;
         break;
       }
+
+      // Per-chat as well as per-category: the shares say there is a problem, these say where.
+      const chat: ChatCost = {
+        file,
+        label: chatLabel(file) ?? new Date(mtime).toLocaleDateString('en-GB'),
+        project: opts.everywhere ? transcriptCwd(file) : undefined,
+        lastActive: new Date(mtime),
+        cost: 0,
+        percent: 0,
+        longChatCost: 0,
+        peakContext: 0,
+        helperRuns: 0,
+        helpers: [],
+      };
+      const byModel = new Map<string, HelperCost>();
+      const addHelper = (t: TurnTokens, model: string | undefined, at: number) => {
+        const c = account(t, model, at);
+        weighted.helpers += weightedCost(t);
+        money.helpers += c;
+        chat.cost += c;
+        const key = model ?? 'unknown';
+        helperModels.add(key);
+        const h = byModel.get(key) ?? { model: key, runs: 0, usd: 0 };
+        h.usd += c;
+        byModel.set(key, h);
+      };
+
+      let read: { turns: Turn[]; complete: boolean };
       try {
-        walkTranscript(path.join(helperDir, name), (usage, model) => {
-          rawTokens += billed(usage);
-          const c = weightedCost(usage);
-          totals.helpers += c;
-          chat.cost += c;
-          if (model) {
-            helperModels.add(model);
-          }
-        });
+        read = readTurns(file, deadline);
       } catch {
-        // Unreadable helper transcript: it simply does not contribute.
+        continue;
+      }
+      partial ||= !read.complete;
+      for (const turn of read.turns) {
+        if (!fresh(turn, mtime)) {
+          continue;
+        }
+        // Older Claude Code wrote helper turns inline, flagged as sidechain.
+        if (turn.sidechain) {
+          addHelper(turn.tokens, turn.model, isNaN(turn.at) ? mtime : turn.at);
+          continue;
+        }
+        const c = account(turn.tokens, turn.model, isNaN(turn.at) ? mtime : turn.at);
+        const w = weightedCost(turn.tokens);
+        const ctx = promptTokens(turn.tokens);
+        chat.cost += c;
+        chat.peakContext = Math.max(chat.peakContext, ctx);
+        if (ctx >= longChatThreshold) {
+          weighted.longChats += w;
+          money.longChats += c;
+          chat.longChatCost += c;
+        } else {
+          weighted.normal += w;
+          money.normal += c;
+        }
+      }
+
+      // Helper agents keep their own transcripts, one directory per parent session.
+      // That separation is what makes the split measurable rather than guessed.
+      for (const h of helpers) {
+        if (Date.now() > deadline) {
+          partial = true;
+          break;
+        }
+        let ht: { turns: Turn[]; complete: boolean };
+        try {
+          ht = readTurns(h, deadline);
+        } catch {
+          continue;
+        }
+        partial ||= !ht.complete;
+        let counted = false;
+        const models = new Set<string>();
+        for (const turn of ht.turns) {
+          if (!fresh(turn, mtime)) {
+            continue;
+          }
+          counted = true;
+          models.add(turn.model ?? 'unknown');
+          addHelper(turn.tokens, turn.model, isNaN(turn.at) ? mtime : turn.at);
+        }
+        if (counted) {
+          helperRuns++;
+          chat.helperRuns++;
+          for (const m of models) {
+            byModel.get(m)!.runs++;
+          }
+        }
+      }
+
+      if (chat.cost > 0) {
+        chat.helpers = [...byModel.values()].sort((a, b) => b.usd - a.usd);
+        chats.push(chat);
+        sessions++;
+        projectDirs.add(dir);
       }
     }
   }
+  const projects = projectDirs.size;
 
-  const total = totals.helpers + totals.longChats + totals.normal;
-  if (!total) {
+  const total = weighted.helpers + weighted.longChats + weighted.normal;
+  const usdTotal = money.helpers + money.longChats + money.normal;
+  if (!total && !usdTotal) {
     return undefined;
   }
 
   // A slice that exists must be visible: rounding a real 0.4% down to nothing would
   // tell the user "you spend zero here", which is not what we measured.
-  const slice = (label: string, tokens: number): SpendSlice => ({
+  const slice = (label: string, tokens: number, usd: number): SpendSlice => ({
     label,
     tokens,
-    percent: tokens === 0 ? 0 : Math.max(1, Math.round((tokens / total) * 100)),
+    usd,
+    percent: usd === 0 ? 0 : Math.max(1, Math.round((usd / Math.max(usdTotal, 1e-9)) * 100)),
   });
+
+  // Every day of the period, empty ones included, so a chart has no silent gaps.
+  const byDay: DaySpend[] = [];
+  const firstDay = new Date(since);
+  firstDay.setHours(0, 0, 0, 0);
+  // Calendar steps, not 24-hour ones: a 25-hour DST day must not swallow the next.
+  for (const d = firstDay; d.getTime() <= Date.now(); d.setDate(d.getDate() + 1)) {
+    byDay.push({ day: localDay(d.getTime()), usd: perDay.get(localDay(d.getTime())) ?? 0 });
+  }
 
   return {
     slices: [
-      slice('Helper agents', totals.helpers),
-      slice('Long chats', totals.longChats),
-      slice('Normal work', totals.normal),
+      slice('Helper agents', weighted.helpers, money.helpers),
+      slice('Long chats', weighted.longChats, money.longChats),
+      slice('Normal work', weighted.normal, money.normal),
     ],
     total,
+    usd: usdTotal,
     rawTokens,
     chats: chats
-      .map((c) => ({ ...c, percent: Math.round((c.cost / Math.max(1, total)) * 100) }))
+      .map((c) => ({ ...c, percent: Math.round((c.cost / Math.max(usdTotal, 1e-9)) * 100) }))
       .sort((a, b) => b.cost - a.cost),
     helperRuns,
     helperModels: [...helperModels],
@@ -563,7 +837,72 @@ export function spendBreakdown(
     partial,
     longChatThreshold,
     days,
+    byDay,
+    cache,
+    guessedModels: [...guessed],
+    projects,
   };
+}
+
+type SpendOpts = Parameters<typeof spendBreakdown>[1];
+const spendCache = new Map<string, { at: number; value: SpendBreakdown | undefined }>();
+const SPEND_CACHE_MS = 60_000;
+
+/**
+ * spendBreakdown reads whole transcripts; the panels render it on every refresh. A minute of
+ * memory keeps the UI responsive without serving stale figures for long, and an explicit
+ * refresh clears it.
+ */
+/**
+ * What one chat has cost since it began — its own turns and every helper it started — with no
+ * period cut. A session budget is about the chat, not about this week's slice of it.
+ */
+const chatTotals = new Map<string, { mtime: number; usd: number; complete: boolean }>();
+export function chatTotalUsd(file: string, deadline = Date.now() + 1500): { usd: number; complete: boolean } | undefined {
+  const helpers = helperFiles(path.join(path.dirname(file), path.basename(file, '.jsonl')));
+  let mtime: number;
+  try {
+    mtime = fs.statSync(file).mtimeMs;
+    for (const h of helpers) {
+      mtime = Math.max(mtime, fs.statSync(h).mtimeMs);
+    }
+  } catch {
+    return undefined;
+  }
+  const hit = chatTotals.get(file);
+  if (hit && hit.mtime === mtime && hit.complete) {
+    return { usd: hit.usd, complete: true };
+  }
+  let usd = 0;
+  let complete = true;
+  for (const f of [file, ...helpers]) {
+    try {
+      const r = readTurns(f, deadline);
+      complete &&= r.complete;
+      for (const t of r.turns) {
+        usd += turnUsdParts(t.tokens, t.model).total;
+      }
+    } catch {
+      complete = false;
+    }
+  }
+  chatTotals.set(file, { mtime, usd, complete });
+  return { usd, complete };
+}
+
+export function spendBreakdownCached(workspaceRoot: string | undefined, opts: SpendOpts = {}): SpendBreakdown | undefined {
+  const key = JSON.stringify([workspaceRoot ?? '', opts]);
+  const hit = spendCache.get(key);
+  if (hit && Date.now() - hit.at < SPEND_CACHE_MS) {
+    return hit.value;
+  }
+  const value = spendBreakdown(workspaceRoot, opts);
+  spendCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+export function invalidateSpendCache(): void {
+  spendCache.clear();
 }
 
 /** True when Claude Code has ever run on this machine — drives the "your tools" list. */
@@ -1162,6 +1501,9 @@ export interface Conversation {
   contextTokens: number;
   model?: string;
   lastActivity: Date;
+  /** Claude only: when the model last answered, and the cache lifetime it wrote with. */
+  lastReplyAt?: Date;
+  cacheTtl?: CacheTtl;
   /** Claude only: the transcript, for the sub-agent count and `/compact`. */
   file?: string;
   /**
@@ -1462,4 +1804,9 @@ function claudeTranscriptDirs(workspaceRoot: string | undefined, everywhere: boo
     // No transcript folder at all: a machine where Claude Code has never run.
   }
   return here ? [here, ...others] : others;
+}
+
+/** A chat's title for a notification: its slug or first prompt, else its file name. */
+export function chatLabelOf(file: string): string {
+  return chatLabel(file) ?? path.basename(file, '.jsonl').slice(0, 8);
 }

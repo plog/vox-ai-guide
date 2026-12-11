@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { claudeUserDir, exists } from './paths';
+import { claudeUserDir, exists, parseJsonc } from './paths';
 import { historyTraces, scannableTraces } from './tools';
 
 /**
@@ -72,7 +72,11 @@ const DETECTORS: Detector[] = [
 
 // --- Personal data ----------------------------------------------------------
 
-const EMAIL_RE = /\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b/g;
+/**
+ * Local part must not follow `@`, `/` or `:` (npm scopes `@types/node`, git remotes
+ * `git@host:org`), and the domain must end on a letter TLD (`pkg@2.0.1` is a version).
+ */
+const EMAIL_RE = /(?<![@\/:\w.+-])([A-Za-z0-9][A-Za-z0-9._%+-]*)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24})\b(?![\/@])/g;
 
 /** Role and machine accounts: not a person, so not personal data. */
 const IMPERSONAL_LOCAL =
@@ -154,7 +158,19 @@ function classifyPersonal(text: string): string | undefined {
 }
 
 /** A key that says "password": the name is the classification. */
-const PASSWORD_KEY = /pass(?:word|wd)?|pwd/i;
+const PASSWORD_KEY = {
+  /**
+   * `password`, `dbPasswd`, `PASSPHRASE` anywhere; `pass` and `pwd` only as a whole word
+   * (`db_pass`, `smtpPwd`) — so `bypass`, `passthrough` and `compass` stay quiet.
+   */
+  test(key: string): boolean {
+    return (
+      /passw(?:or)?d|passphrase/i.test(key) ||
+      /(?:^|[_.\-\s])(?:pass|pwd)(?:$|[_.\-\s])/i.test(key) ||
+      /[a-z0-9](?:Pass|Pwd|PASS|PWD)(?:$|[A-Z_.\-])/.test(key)
+    );
+  },
+};
 
 /**
  * Subtrees where personal data is the tool working as designed, not a leak:
@@ -173,7 +189,7 @@ const SUSPECT_KEY = /(api[_-]?key|secret|token|password|passwd|credential|auth[_
  * describe metadata, not an authentication value.
  */
 const NOT_A_SECRET_KEY =
-  /(date|_at|At|time|count|expiry|expires|enabled|disabled|version|url|uri|path|file|name|type|source|helper|header)$/;
+  /(date|_at|time|count|expiry|expires|enabled|disabled|version|url|uri|path|file|name|type|source|helper|header|env|var|policy|length|minlength|maxlength|hint|label|prompt)$|[a-z]At$/i;
 
 /** An ISO date or a timestamp clears the entropy bar without being a secret. */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}([T ]|$)|^\d{10,13}$/;
@@ -191,10 +207,14 @@ function isPlaceholder(value: string): boolean {
   if (/^\$\{[^}]*\}$/.test(v) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(v) || /^%[^%]+%$/.test(v)) {
     return true;
   }
-  if (/^<[^>]*>$/.test(v)) {
+  if (/^<[^>]*>$/.test(v) || /^\{\{[^}]*\}\}$/.test(v) || /^\[[A-Z_ ]+\]$/.test(v)) {
     return true;
   }
-  if (/^(x{3,}|\.{3,}|…|-+|\*{3,})$/i.test(v)) {
+  // Masked or filler: xxxx, ****, ..., sk-..., sk-xxxx, ghp_XXXX, abc…
+  if (/^(x{3,}|\.{3,}|…|-+|\*{3,}|•{3,})$/i.test(v) || /(\.{3}|…|\*{3,}|x{6,}|X{6,})/.test(v)) {
+    return true;
+  }
+  if (/^[A-Za-z]{2,5}[-_](x+|\*+|\.+|<[^>]*>)$/i.test(v)) {
     return true;
   }
   return /^(changeme|change[_-]?me|replace[_-]?me|your[_-]?\w*|my[_-]?\w*|todo|tbd|none|null|true|false|example|sample|dummy|test|placeholder)$/i.test(
@@ -239,6 +259,8 @@ interface GitStatus {
   inRepo: boolean;
   tracked: boolean;
   ignored: boolean;
+  /** git could not answer: `tracked` is a worst-case assumption. */
+  unsure?: boolean;
 }
 
 const gitCache = new Map<string, boolean>();
@@ -247,12 +269,20 @@ const gitCache = new Map<string, boolean>();
  * execFile rather than exec: no shell, so a hostile directory name cannot turn into
  * command injection.
  */
-function git(cwd: string, args: string[]): boolean {
+function git(cwd: string, args: string[]): boolean | undefined {
   try {
-    execFileSync('git', args, { cwd, stdio: ['ignore', 'ignore', 'ignore'], timeout: 3000 });
+    // A cloned repo's own .git/config can name a program to run (core.fsmonitor, hooks path):
+    // switched off, so scanning an untrusted folder never executes anything from it.
+    execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      timeout: 3000,
+    });
     return true;
-  } catch {
-    return false;
+  } catch (e) {
+    // Exit 1 is git's "no" (untracked, not ignored). Anything else — git missing, timeout,
+    // corrupt repo — is "don't know", and must not read as "safe".
+    return (e as { status?: number | null }).status === 1 ? false : undefined;
   }
 }
 
@@ -260,26 +290,33 @@ function gitStatus(file: string): GitStatus {
   const cwd = path.dirname(file);
   let inRepo = gitCache.get(cwd);
   if (inRepo === undefined) {
-    inRepo = git(cwd, ['rev-parse', '--is-inside-work-tree']);
+    // rev-parse exits 128 outside a repo: treat any failure as "no repo".
+    inRepo = git(cwd, ['rev-parse', '--is-inside-work-tree']) === true;
     gitCache.set(cwd, inRepo);
   }
   if (!inRepo) {
     return { inRepo: false, tracked: false, ignored: false };
   }
+  const tracked = git(cwd, ['ls-files', '--error-unmatch', file]);
+  const ignored = git(cwd, ['check-ignore', '-q', file]);
   return {
     inRepo: true,
-    tracked: git(cwd, ['ls-files', '--error-unmatch', file]),
-    ignored: git(cwd, ['check-ignore', '-q', file]),
+    // Unknown counts as tracked: overstating the exposure beats hiding a pushed secret.
+    tracked: tracked !== false,
+    ignored: ignored === true,
+    unsure: tracked === undefined,
   };
 }
 
 // --- File walking -----------------------------------------------------------
 
-/** Strips JSONC comments — .vscode/settings.json and .mcp.json allow them. */
-function stripComments(text: string): string {
-  return text
-    .replace(/("(?:\\.|[^"\\])*")|\/\*[\s\S]*?\*\//g, (m, str) => str ?? '')
-    .replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*/g, (m, str) => str ?? '');
+/** A key name can itself be a token (`{"sk-ant-…": true}`): a finding must never print it. */
+function maskSecrets(text: string): string {
+  let out = text;
+  for (const d of DETECTORS) {
+    out = out.replace(new RegExp(d.re.source, d.re.flags.includes('g') ? d.re.flags : d.re.flags + 'g'), '‹hidden›');
+  }
+  return out;
 }
 
 /** First line (1-indexed) where a fragment appears. 1 when not found. */
@@ -330,7 +367,7 @@ interface Hit {
 /** Walks JSON while keeping the logical key path — without ever retaining values. */
 function scanJsonValue(node: unknown, keyPath: string[], raw: string, out: Hit[]): void {
   if (typeof node === 'string') {
-    const where = keyPath.join('.') || '(root)';
+    const where = maskSecrets(keyPath.join('.') || '(root)');
     const known = classify(node);
     if (known) {
       out.push({ what: known, where, line: lineOf(raw, node), certain: true, kind: 'credential' });
@@ -387,7 +424,7 @@ function scanLines(raw: string): Hit[] {
   const out: Hit[] = [];
   raw.split('\n').forEach((text, i) => {
     const key = /"([^"]+)"\s*:/.exec(text)?.[1] ?? /^\s*([A-Z][A-Z0-9_]*)\s*=/.exec(text)?.[1];
-    const where = key ?? `line ${i + 1}`;
+    const where = key ? maskSecrets(key) : `line ${i + 1}`;
     for (const d of DETECTORS) {
       if (d.re.test(text)) {
         out.push({ what: d.label, where, line: i + 1, certain: true, kind: 'credential' });
@@ -408,7 +445,10 @@ function scanFile(file: string): Hit[] {
   let raw: string;
   try {
     if (fs.statSync(file).size > MAX_BYTES) {
-      return [];
+      // Silently skipping would read as "clean". Say it was not checked.
+      return [
+        { what: 'file too large to check (over 2 MB)', where: '(whole file)', line: 1, certain: false, kind: 'credential' },
+      ];
     }
     raw = fs.readFileSync(file, 'utf8');
   } catch {
@@ -417,7 +457,7 @@ function scanFile(file: string): Hit[] {
 
   if (/\.jsonc?$/.test(file)) {
     try {
-      const parsed = JSON.parse(stripComments(raw));
+      const parsed = parseJsonc(raw);
       const out: Hit[] = [];
       scanJsonValue(parsed, [], raw, out);
       return out;
@@ -507,7 +547,7 @@ export function scanSecrets(workspaceRoot?: string): Finding[] {
       out.push({
         file: t.file,
         line: h.line,
-        what: h.what,
+        what: g.unsure ? `${h.what} (git status unknown)` : h.what,
         where: h.where,
         exposure: exposure(g.tracked, t.loadedInPrompt),
         tracked: g.tracked,
@@ -530,6 +570,10 @@ export interface TranscriptReport {
   kinds: string[];
   /** Which tools' logs were involved — a developer rarely knows they all keep one. */
   tools: string[];
+  /** Logs found on disk; more than `filesScanned` means the all-clear covers only part of them. */
+  filesFound: number;
+  /** Logs that could not be opened, or were read only in part. */
+  unreadable: number;
   truncated: boolean;
 }
 
@@ -592,6 +636,7 @@ export function scanTranscripts(
   const tools = new Set<string>();
   let filesWithSecrets = 0;
   let filesScanned = 0;
+  let unreadable = 0;
   let truncated = files.length > maxFiles;
 
   for (const { file } of slice) {
@@ -608,8 +653,12 @@ export function scanTranscripts(
         const buf = Buffer.alloc(1024 * 1024);
         let pos = 0;
         let read = 0;
+        // The tail of the previous chunk goes in front of the next: a key cut in two at a
+        // chunk boundary must still be seen whole.
+        let carry = '';
         while ((read = fs.readSync(fd, buf, 0, buf.length, pos)) > 0) {
-          const chunk = buf.toString('utf8', 0, read);
+          const chunk = carry + buf.toString('utf8', 0, read);
+          carry = chunk.slice(-512);
           for (const d of DETECTORS) {
             if (d.re.test(chunk)) {
               kinds.add(d.label);
@@ -619,6 +668,7 @@ export function scanTranscripts(
           pos += read;
           if (Date.now() - started > budgetMs) {
             truncated = true;
+            unreadable++;
             break;
           }
         }
@@ -626,7 +676,7 @@ export function scanTranscripts(
         fs.closeSync(fd);
       }
     } catch {
-      /* unreadable: skip */
+      unreadable++;
     }
     if (found) {
       filesWithSecrets++;
@@ -634,5 +684,13 @@ export function scanTranscripts(
     }
   }
 
-  return { filesScanned, filesWithSecrets, kinds: [...kinds], tools: [...tools], truncated };
+  return {
+    filesScanned,
+    filesWithSecrets,
+    kinds: [...kinds],
+    tools: [...tools],
+    filesFound: files.length,
+    unreadable,
+    truncated: truncated || unreadable > 0,
+  };
 }
